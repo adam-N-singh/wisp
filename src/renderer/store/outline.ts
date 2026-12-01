@@ -1,7 +1,7 @@
 // The full conversation outline ("Show full conversation"): the items of each conversation whose
 // panel is open, read from the gateway when it opens and kept live from "outline" events. Events
 // that come while the read is on its way are applied over its reply once it arrives, so nothing
-// that changed meanwhile is lost. A conversation is named by its agent's id (a subagent's later).
+// that changed meanwhile is lost. A conversation is named by its agent's id, or a subagent's by its own.
 import { applyOutlineEvent, type ConversationOutlineEvent, type ConversationOutlineItem } from "../../shared/model";
 import { gateway } from "../bridge";
 import { Store } from "./store";

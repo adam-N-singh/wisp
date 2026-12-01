@@ -2459,6 +2459,11 @@ button.reply-quote:hover {
   min-width: 0;
 }
 
+/* In this column the conversation would otherwise grow to its transcript's full height, past the stage. */
+.thread--companion {
+  min-height: 0;
+}
+
 .page-workspace--narrow .page-workspace__chat,
 .page-workspace--narrow .page-workspace__page {
   flex: 1;
@@ -4571,6 +4576,31 @@ button.reply-quote:hover {
   scrollbar-width: none;
 }
 
+/* A subagent's tab: its title, cut short, with a spinner while it runs. */
+.outline__tab--subagent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.outline__tab--subagent .outline-tool__spinner {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+}
+
+.outline__meta {
+  margin: 0;
+  padding: 6px 26px 0;
+  font-size: 12px;
+  color: var(--wisp-text-secondary);
+}
+
 .outline__body {
   flex: 1;
   overflow-y: auto;
@@ -6124,6 +6154,300 @@ button.reply-quote:hover {
 .skills__group-note {
   margin: 0 0 8px;
   font-size: var(--font-size-sm);
+}
+
+/* ---- task threads: the card in the chat, the thread view, rows in the sidebar and the info pane ---- */
+
+.task-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 34px);
+  max-width: 560px;
+  margin-left: 34px;
+  padding: 10px 12px;
+  border: 1px solid var(--wisp-border-tertiary-translucent);
+  border-radius: var(--radius-xl);
+  background: var(--wisp-bg-pane);
+  color: var(--wisp-text-primary);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+
+.task-card:hover:not(:disabled) {
+  border-color: var(--wisp-border-secondary-translucent);
+  background: var(--wisp-bg-quaternary);
+}
+
+.task-card:focus-visible {
+  outline: 2px solid var(--wisp-border-focus-primary);
+  outline-offset: 1px;
+}
+
+.task-card--attention {
+  border-color: var(--wisp-border-warn-primary);
+}
+
+.task-card--deleted {
+  cursor: default;
+  color: var(--wisp-text-tertiary);
+}
+
+.task-card__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-base);
+  background: var(--wisp-bg-secondary);
+  color: var(--wisp-icon-secondary);
+}
+
+.task-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.task-card__kicker {
+  font-size: var(--font-size-xs);
+  color: var(--wisp-text-tertiary);
+}
+
+.task-card__title {
+  font-weight: var(--font-weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-card--deleted .task-card__title {
+  text-decoration: line-through;
+}
+
+.task-card__excerpt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-sm);
+  color: var(--wisp-text-secondary);
+}
+
+.task-card__state,
+.task-thread__state {
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-sm);
+  color: var(--wisp-text-tertiary);
+}
+
+.task-card__state--working {
+  color: var(--wisp-text-accent-primary);
+}
+
+.task-card__state--attention {
+  color: var(--wisp-text-warn-primary);
+}
+
+.task-card__state--done {
+  color: var(--wisp-text-success-primary);
+}
+
+.task-card--deleted .task-card__state {
+  color: var(--wisp-text-tertiary);
+}
+
+.task-thread__crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-xs);
+  line-height: 14px;
+  color: var(--wisp-text-tertiary);
+}
+
+.task-thread__crumbs .link-button {
+  font-size: inherit;
+}
+
+.task-thread__root {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  /* The transcript's column: 760 px, less its padding. */
+  width: min(712px, calc(100% - 48px));
+  margin: 12px auto 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--wisp-border-secondary-translucent);
+  border-radius: var(--radius-base);
+  background: var(--wisp-bg-pane);
+  flex-shrink: 0;
+}
+
+.task-thread__root-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--font-size-xs);
+  color: var(--wisp-text-tertiary);
+}
+
+.task-thread__root-text {
+  max-height: 7.5em;
+  overflow: auto;
+  font-size: var(--font-size-sm);
+  color: var(--wisp-text-secondary);
+}
+
+.task-thread__root-text > :first-child {
+  margin-top: 0;
+}
+
+.task-thread__root-text > :last-child {
+  margin-bottom: 0;
+}
+
+.task-thread__done {
+  align-self: center;
+  margin: 0 0 6px;
+  font-size: var(--font-size-sm);
+  color: var(--wisp-text-tertiary);
+}
+
+.intro--thread {
+  margin-top: 8vh;
+}
+
+.sidebar__threads {
+  margin: 0 0 4px 30px;
+  padding: 0;
+  list-style: none;
+}
+
+.thread-row-item {
+  position: relative;
+}
+
+.thread-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--wisp-text-primary);
+  text-align: left;
+}
+
+.thread-row:hover {
+  background: var(--wisp-bg-hover);
+}
+
+.thread-row--selected,
+.thread-row--selected:hover {
+  background: var(--wisp-bg-active);
+}
+
+.thread-row__icon {
+  flex-shrink: 0;
+  color: var(--wisp-icon-tertiary);
+}
+
+.thread-row--done .thread-row__icon {
+  color: var(--wisp-text-success-primary);
+}
+
+.thread-row__text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.thread-row__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-sm);
+}
+
+.thread-row__name--unread {
+  font-weight: var(--font-weight-semibold);
+}
+
+.thread-row__status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-xs);
+  color: var(--wisp-text-tertiary);
+}
+
+.thread-row__status--working {
+  color: var(--wisp-text-accent-primary);
+}
+
+.thread-row__status--attention {
+  color: var(--wisp-text-warn-primary);
+}
+
+.thread-row__pin {
+  flex-shrink: 0;
+  color: var(--wisp-icon-tertiary);
+}
+
+.thread-row__time {
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+  color: var(--wisp-text-quaternary);
+}
+
+/* The row's actions button, over its end while hovered, focused or open. */
+.thread-row__more {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  background: var(--wisp-bg-sidebar);
+  opacity: 0;
+}
+
+.thread-row-item--pane .thread-row__more {
+  background: var(--wisp-bg-pane);
+}
+
+.thread-row-item:hover .thread-row__more,
+.thread-row-item--menu .thread-row__more,
+.thread-row__more:focus-visible {
+  opacity: 1;
+}
+
+.thread-row-item:hover .thread-row__time,
+.thread-row-item--menu .thread-row__time {
+  visibility: hidden;
+}
+
+.threads-section__list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
 }
 
 ::-webkit-scrollbar {

@@ -4,7 +4,7 @@
 import { type CSSProperties, type MouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentSummary, MessageEntry, TranscriptWord, VoiceMemo } from "../../shared/model";
 import { useStore } from "../store/store";
-import { claimPlayback, MEMO_SPEEDS, memoAudioUrl, memoSpeed, readAloud, readAloudErrors, readingAloud, releasePlayback, setMemoSpeed, stopReadingAloud, useVoiceCapabilities } from "../store/voice";
+import { claimPlayback, MEMO_SPEEDS, memoAudioUrl, memoSpeed, readAloud, readAloudErrors, readAloudKey, readingAloud, releasePlayback, setMemoSpeed, stopReadingAloud, useVoiceCapabilities } from "../store/voice";
 import { Icon } from "./icons";
 
 /** "0:42", "1:05:09". */
@@ -213,16 +213,18 @@ export function PendingVoiceMemo({ durationMs }: { durationMs: number }) {
 }
 
 /** Under a reply: Read aloud, in the agent's voice; Stop while it reads. Hidden when no connected provider can speak. */
-export function ReadAloud({ agent, entry }: { agent: AgentSummary; entry: MessageEntry }) {
+export function ReadAloud({ agent, sessionId, entry }: { agent: AgentSummary; sessionId?: string; entry: MessageEntry }) {
   const capabilities = useVoiceCapabilities(agent.id);
-  const current = useStore(readingAloud, (state) => (state?.agentId === agent.id && state.entryId === entry.id ? state : null));
-  const error = useStore(readAloudErrors, (state) => state[entry.id]);
+  // The same entry id in another of the agent's conversations is another reply.
+  const key = readAloudKey(agent.id, entry.id, sessionId);
+  const current = useStore(readingAloud, (state) => (state?.key === key ? state : null));
+  const error = useStore(readAloudErrors, (state) => state[key]);
   // Leaving the conversation stops reading it.
   useEffect(
     () => () => {
-      if (readingAloud.get()?.entryId === entry.id) stopReadingAloud();
+      if (readingAloud.get()?.key === key) stopReadingAloud();
     },
-    [entry.id],
+    [key],
   );
   if (capabilities?.speech == null && current == null && error == null) return null;
   const label =
@@ -234,7 +236,7 @@ export function ReadAloud({ agent, entry }: { agent: AgentSummary; entry: Messag
         className="read-aloud__button"
         aria-label={current != null ? "Stop reading aloud" : "Read aloud"}
         title={current != null ? "Stop" : "Read aloud"}
-        onClick={() => (current != null ? stopReadingAloud() : void readAloud(agent, entry.id))}
+        onClick={() => (current != null ? stopReadingAloud() : void readAloud(agent, entry.id, sessionId))}
       >
         <Icon name={current != null ? "stop" : "speaker"} size={14} />
         {label != null ? <span className={current?.state === "loading" ? "shimmer" : undefined}>{label}</span> : null}

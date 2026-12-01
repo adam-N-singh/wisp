@@ -1,6 +1,7 @@
-// App-level UI state: the selected agent (persisted as `selection.last-agent`),
-// the current view, and open dialogs.
+// App-level UI state: the selected agent (persisted as `selection.last-agent`) and the task thread
+// open in place of its chat, the current view, and open dialogs.
 import type { BotTemplateSource } from "../../shared/edges";
+import { taskSessionId } from "../../shared/model";
 import { gateway, main } from "../bridge";
 import { closeFind } from "./find";
 import { closePage, stage } from "./pages";
@@ -32,17 +33,23 @@ export type Dialog =
   /** Connect Apps, at the gallery or at one app or server. */
   | { kind: "connect-apps"; appId?: string; serverId?: string; tab?: ConnectAppsTab }
   /** The agent's full conversation: thinking, replies, cards and tool calls. */
-  | { kind: "outline"; agentId: string }
+  /** `conversationId`: the tab it opens on, a subagent's (the agent's main conversation without). */
+  | { kind: "outline"; agentId: string; conversationId?: string }
   /** The agent's background work still running ("Async tasks"). */
   | { kind: "background-work"; agentId: string }
   /** Share as template, from an agent's menu. */
   | { kind: "share-template"; agentId: string }
   /** Add Bot: a template from a link, a file or pasted text, previewed before anything is created. */
   | { kind: "add-bot"; source?: BotTemplateSource; sourceLabel?: string }
+  /** A task thread's Rename… and Delete…. */
+  | { kind: "rename-task"; agentId: string; taskId: string }
+  | { kind: "delete-task"; agentId: string; taskId: string }
   | null;
 
 export interface AppState {
   agentId: string | null;
+  /** The agent's task thread open in place of its chat. */
+  taskId: string | null;
   view: "chat" | "settings";
   settingsSection: SettingsSection;
   dialog: Dialog;
@@ -53,18 +60,29 @@ export interface AppState {
 
 const LAST_AGENT = sliceKey("selection.last-agent");
 
-export const app = new Store<AppState>({ agentId: null, view: "chat", settingsSection: "general", dialog: null, search: "", showHidden: false });
+export const app = new Store<AppState>({ agentId: null, taskId: null, view: "chat", settingsSection: "general", dialog: null, search: "", showHidden: false });
 
+/** Opens the agent's chat (its main conversation), out of any thread. */
 export function selectAgent(agentId: string | null): void {
   // The find bar belongs to one conversation, and the page stage to one agent's chat.
   if (agentId !== app.get().agentId) closeFind();
   if (agentId !== stage.get().open?.agentId) closePage();
-  app.set((state) => ({ ...state, agentId, view: "chat" }));
+  app.set((state) => ({ ...state, agentId, taskId: null, view: "chat" }));
   void main.noteOpenAgent({ agentId }).catch(() => undefined);
   if (agentId == null) return;
   writeSlice(LAST_AGENT, 1, { agentId });
   void openTranscript(agentId);
   if (getAgent(agentId)?.hasUnread) void gateway.markAgentUnread({ id: agentId, isUnread: false }).catch(() => undefined);
+}
+
+/** Opens one of the agent's task threads in place of its chat; the chat's unread state stays as it is. */
+export function openTask(agentId: string, taskId: string): void {
+  closeFind();
+  closePage();
+  app.set((state) => ({ ...state, agentId, taskId, view: "chat" }));
+  void main.noteOpenAgent({ agentId }).catch(() => undefined);
+  writeSlice(LAST_AGENT, 1, { agentId });
+  void openTranscript(agentId, taskSessionId(taskId));
 }
 
 export function openSettings(section: SettingsSection = "general"): void {
@@ -87,8 +105,8 @@ export function openConnectApps(at: { appId?: string; serverId?: string; tab?: C
   openDialog({ kind: "connect-apps", ...at });
 }
 
-export function openOutline(agentId: string): void {
-  openDialog({ kind: "outline", agentId });
+export function openOutline(agentId: string, conversationId?: string): void {
+  openDialog({ kind: "outline", agentId, ...(conversationId != null ? { conversationId } : {}) });
 }
 
 export function openAsyncTasks(agentId: string): void {
@@ -107,13 +125,13 @@ export async function restoreSelection(): Promise<void> {
   if (target != null) selectAgent(target.id);
 }
 
-// Keep the viewed agent's unread state clear while the window is focused.
+// Keep the viewed agent's unread state clear while the window is focused (not while one of its threads is open instead).
 roster.subscribe(() => {
-  const { agentId, view } = app.get();
-  if (agentId == null || view !== "chat" || !document.hasFocus()) return;
+  const { agentId, taskId, view } = app.get();
+  if (agentId == null || taskId != null || view !== "chat" || !document.hasFocus()) return;
   if (getAgent(agentId)?.hasUnread) void gateway.markAgentUnread({ id: agentId, isUnread: false }).catch(() => undefined);
 });
 window.addEventListener("focus", () => {
-  const { agentId } = app.get();
-  if (agentId != null && getAgent(agentId)?.hasUnread) void gateway.markAgentUnread({ id: agentId, isUnread: false }).catch(() => undefined);
+  const { agentId, taskId } = app.get();
+  if (agentId != null && taskId == null && getAgent(agentId)?.hasUnread) void gateway.markAgentUnread({ id: agentId, isUnread: false }).catch(() => undefined);
 });

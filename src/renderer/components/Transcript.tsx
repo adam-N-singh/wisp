@@ -6,8 +6,28 @@
 // Messages have a hover toolbar (MessageActions.tsx). A document the agent wrote is a
 // card that opens it on the page stage (PageCard.tsx). In a group chat each member's post shows its
 // name and avatar, and a member's approval or question is answered in that member's session.
+// It shows the agent's chat, or one of its task threads (`sessionId`), whose rows copied from the
+// chat when it was made (`inherited`) stay hidden; a thread's card in the chat is Threads.tsx's.
 import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { type AgentSummary, type EventEntry, type InvokedSkill, isSessionRunning, type LocalToolPermissionAsk, type MessageAuthor, type MessageEntry, type NoticeEntry, type SendMessageEntry, type ToolCallEntry, type TranscriptEntry, type UserAttachmentEntry, type WebSource } from "../../shared/model";
+import {
+  type AgentSummary,
+  type AgentTask,
+  type CurrentActivity,
+  type EventEntry,
+  type InvokedSkill,
+  isSessionRunning,
+  type LocalToolPermissionAsk,
+  MAIN_SESSION,
+  type MessageAuthor,
+  type MessageEntry,
+  type NoticeEntry,
+  type SendMessageEntry,
+  type ToolCallEntry,
+  type TranscriptEntry,
+  transcriptReplicaKey,
+  type UserAttachmentEntry,
+  type WebSource,
+} from "../../shared/model";
 import { VAULT_PERMISSION_ID } from "../../shared/vault";
 import { desktop, gateway, main } from "../bridge";
 import { find } from "../store/find";
@@ -23,6 +43,7 @@ import { Icon, type IconName } from "./icons";
 import { Markdown } from "./Markdown";
 import { FeedbackReasons, MessageFooter, MessageToolbar, ReplyQuote } from "./MessageActions";
 import { PageCard, PageEditsLine } from "./PageCard";
+import { TaskCard } from "./Threads";
 import { startOfDay, timestampLabel } from "./time";
 import { VisualizationCard } from "./VisualizationCard";
 import { PendingVoiceMemo, ReadAloud, VoiceMemoMessage } from "./Voice";
@@ -46,6 +67,8 @@ function toRows(entries: TranscriptEntry[], pending: PendingSend[]): Row[] {
     previous = at;
   };
   for (const entry of entries) {
+    // A thread's copy of the chat it was made from is its context, not its conversation.
+    if (entry.inherited === true) continue;
     if (entry.kind === "tool-call") {
       const last = rows[rows.length - 1];
       if (last?.kind === "tools") {
@@ -58,7 +81,7 @@ function toRows(entries: TranscriptEntry[], pending: PendingSend[]): Row[] {
       continue;
     }
     if (entry.kind === "message" && entry.role === "assistant" && entry.content.length === 0 && (entry.reasoning ?? "").length === 0) continue;
-    // What the box told the agent (a background task's end) isn't part of the chat.
+    // What the box told the agent (a background task's end, a thread finishing) isn't part of the chat.
     if (entry.kind === "message" && entry.suppressed != null) continue;
     stamp(entry.timestampMs, entry.id);
     rows.push({ kind: "entry", entry });
@@ -85,6 +108,10 @@ function useMinuteClock(): number {
 /** What messages need from the transcript around them. */
 interface Surroundings {
   agent: AgentSummary;
+  /** The conversation: the agent's chat (""), or one of its threads. */
+  sessionId: string;
+  /** Messages offer Create Thread: in a bot's chat, not in a group chat or a thread. */
+  threadable: boolean;
   /** Scrolls to an entry (loading older pages to reach it) and flashes it. */
   jumpTo(entryId: string): void;
 }
@@ -94,8 +121,13 @@ const literalPattern = (query: string) => new RegExp(query.replace(/[.*+?^${}()|
 
 const highlights = () => (typeof CSS !== "undefined" && "highlights" in CSS ? CSS.highlights : null);
 
-export function Transcript({ agent }: { agent: AgentSummary }) {
-  const replica = useStore(replicaStore(agent.id));
+/**
+ * The agent's chat, or with `sessionId` and `task` one of its threads: its rows without what it
+ * inherited, its live state from the thread, and `empty` when it has nothing of its own yet.
+ */
+export function Transcript({ agent, sessionId = MAIN_SESSION, task, empty }: { agent: AgentSummary; sessionId?: string; task?: AgentTask; empty?: ReactNode }) {
+  const inChat = sessionId === MAIN_SESSION;
+  const replica = useStore(replicaStore(agent.id, sessionId));
   const rows = useMemo(() => toRows(replica.entries, replica.pending), [replica.entries, replica.pending]);
   const now = useMinuteClock();
   const scroller = useRef<HTMLDivElement>(null);
@@ -103,7 +135,8 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
   const pinnedToBottom = useRef(true);
   /** Where the view was last scrolled to, so a scroll up by the user can be told from content growing below. */
   const lastTop = useRef(0);
-  const lastAgent = useRef(agent.id);
+  const conversation = transcriptReplicaKey(agent.id, sessionId);
+  const lastConversation = useRef(conversation);
   /** The top row and where it was, so rows added above it don't move the view. */
   const anchor = useRef<{ key: string; top: number } | null>(null);
   /** The newest row's key, to tell new rows from older pages loading above. */
@@ -112,9 +145,15 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
   const [away, setAway] = useState(false);
   /** Rows that arrived while scrolled up. */
   const [unseen, setUnseen] = useState(0);
-  const findQuery = useStore(find, (state) => (state.agentId === agent.id ? state.query.trim() : ""));
-  const hit = useStore(find, (state) => (state.agentId === agent.id ? state.hits[state.index] : undefined));
+  // Find in chat searches the agent's chat.
+  const findQuery = useStore(find, (state) => (inChat && state.agentId === agent.id ? state.query.trim() : ""));
+  const hit = useStore(find, (state) => (inChat && state.agentId === agent.id ? state.hits[state.index] : undefined));
   const revealTick = useStore(find, (state) => state.revealTick);
+  // What the conversation's run is doing: the chat's is on the agent's row, a thread's on the thread.
+  const running = inChat ? isSessionRunning(agent) : (task?.isRunning ?? isSessionRunning(agent, sessionId));
+  const activity: CurrentActivity | undefined = inChat ? agent.currentActivity : task?.currentActivity;
+  const composing = inChat ? agent.isComposingMessage : task?.isComposingMessage === true;
+  const awaiting = inChat ? agent.awaitingUserResponse != null : task?.awaitingUserResponse != null;
 
   // Stay pinned to the newest row unless the user scrolled up; then count what arrives below.
   useLayoutEffect(() => {
@@ -122,8 +161,8 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
     if (element == null) return;
     const last = rows[rows.length - 1];
     const lastKey = last != null ? rowKey(last) : null;
-    if (lastAgent.current !== agent.id) {
-      lastAgent.current = agent.id;
+    if (lastConversation.current !== conversation) {
+      lastConversation.current = conversation;
       pinnedToBottom.current = true;
       anchor.current = null;
       newest.current = lastKey;
@@ -144,7 +183,7 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
     lastTop.current = element.scrollTop;
     const top = element.querySelector<HTMLElement>("[data-row-key]");
     anchor.current = top != null ? { key: top.dataset.rowKey ?? "", top: top.offsetTop } : null;
-  }, [rows, agent.id, agent.isRunning, agent.currentActivity]);
+  }, [rows, conversation, running, activity]);
 
   // Math, diagrams and images grow after they render; a transcript pinned to the bottom stays there.
   const ready = replica.status !== "loading" || replica.entries.length > 0;
@@ -166,7 +205,7 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
     if (hit == null) return;
     let cancelled = false;
     pinnedToBottom.current = false;
-    void revealEntry(agent.id, hit.entryId, hit.seq).then(() => {
+    void revealEntry(agent.id, hit.entryId, hit.seq, sessionId).then(() => {
       if (cancelled) return;
       requestAnimationFrame(() => {
         const row = scroller.current?.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(hit.entryId)}"]`);
@@ -235,7 +274,7 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
     lastTop.current = element.scrollTop;
     setAway(!pinnedToBottom.current && below > 240);
     if (pinnedToBottom.current) setUnseen(0);
-    if (element.scrollTop < 120 && replica.nextBeforeSeq != null) void loadOlder(agent.id);
+    if (element.scrollTop < 120 && replica.nextBeforeSeq != null) void loadOlder(agent.id, sessionId);
   };
 
   const toLatest = () => {
@@ -249,10 +288,12 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
 
   const surroundings: Surroundings = {
     agent,
+    sessionId,
+    threadable: inChat && !agent.isGroup,
     jumpTo: (entryId) => {
       pinnedToBottom.current = false;
       // The reply doesn't know the message's seq, so this pages back (up to 20 pages) until it's there.
-      void revealEntry(agent.id, entryId, 0).then((found) => {
+      void revealEntry(agent.id, entryId, 0, sessionId).then((found) => {
         if (!found) return;
         requestAnimationFrame(() => {
           const row = scroller.current?.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(entryId)}"]`);
@@ -276,7 +317,7 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
       <div className="transcript" ref={scroller} onScroll={onScroll} role="log" aria-live="polite" aria-label="Conversation transcript">
         <div className="transcript__inner" ref={inner}>
           {replica.nextBeforeSeq != null ? <div className="transcript__older">{replica.loadingOlder ? "Loading earlier messages…" : "Scroll up for earlier messages"}</div> : null}
-          {rows.length === 0 ? <Intro agent={agent} /> : null}
+          {rows.length === 0 ? (empty ?? <Intro agent={agent} />) : null}
           {rows.map((row) => {
             if (row.kind === "time") {
               return (
@@ -286,7 +327,7 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
               );
             }
             if (row.kind === "tools") return <ToolGroup key={row.id} rowKey={row.id} calls={row.calls} />;
-            if (row.kind === "pending") return <PendingRow key={row.send.clientNonce} agent={agent} send={row.send} />;
+            if (row.kind === "pending") return <PendingRow key={row.send.clientNonce} agent={agent} sessionId={sessionId} send={row.send} />;
             const entry = row.entry;
             return (
               <div key={entry.id} className={`transcript__row${hit?.entryId === entry.id ? " transcript__row--found" : ""}`} data-row-key={entry.id} data-entry-id={entry.id}>
@@ -297,8 +338,8 @@ export function Transcript({ agent }: { agent: AgentSummary }) {
           })}
           {agent.isGroup ? (
             agent.isRunning && agent.awaitingUserResponse == null ? <GroupActivity room={agent} /> : null
-          ) : isSessionRunning(agent) && !agent.isComposingMessage && agent.awaitingUserResponse == null ? (
-            <Working agent={agent} />
+          ) : running && !composing && !awaiting ? (
+            <Working activity={activity} />
           ) : null}
         </div>
       </div>
@@ -342,7 +383,7 @@ function AuthorAvatar({ agent, from }: { agent: AgentSummary; from: MessageAutho
   return <Avatar shape={member?.avatarShape} color={member?.avatarColor ?? "gray"} size={24} image={member?.avatarDataUrl ?? null} />;
 }
 
-function Working({ agent }: { agent: AgentSummary }) {
+function Working({ activity }: { activity: CurrentActivity | undefined }) {
   return (
     <div className="working" aria-label="Agent is working">
       <span className="working__dots">
@@ -350,7 +391,7 @@ function Working({ agent }: { agent: AgentSummary }) {
         <i />
         <i />
       </span>
-      <span className="working__text">{activityText(agent.currentActivity)}</span>
+      <span className="working__text">{activityText(activity)}</span>
     </div>
   );
 }
@@ -364,7 +405,7 @@ function EntryView({ at, entry }: { at: Surroundings; entry: TranscriptEntry }) 
     case "notice":
       return <NoticeView entry={entry} />;
     case "event":
-      return <EventView entry={entry} />;
+      return <EventView at={at} entry={entry} />;
     case "send-message":
       return <SendMessageView at={at} entry={entry} />;
     default:
@@ -380,7 +421,7 @@ function UserSide({ at, entry, text, quote, container, children }: { at: Surroun
   return (
     <div className="message__anchor" ref={container}>
       {children}
-      <MessageToolbar agentId={at.agent.id} entry={entry} role="user" text={text} quote={quote} container={container} />
+      <MessageToolbar agentId={at.agent.id} sessionId={at.sessionId} threadable={at.threadable} entry={entry} role="user" text={text} quote={quote} container={container} />
     </div>
   );
 }
@@ -415,7 +456,7 @@ function UserMessage({ at, entry }: { at: Surroundings; entry: MessageEntry }) {
           </div>
         </UserSide>
       ) : null}
-      <MessageFooter agentId={at.agent.id} entry={entry} />
+      <MessageFooter agentId={at.agent.id} sessionId={at.sessionId} entry={entry} />
     </div>
   );
 }
@@ -460,11 +501,11 @@ function AssistantMessage({ at, entry }: { at: Surroundings; entry: MessageEntry
         {entry.content.length > 0 ? <Markdown text={entry.content} streaming={entry.isStreaming} /> : null}
         {entry.isStreaming && entry.content.length > 0 ? <span className="caret" /> : null}
         {entry.content.length > 0 && (entry.sources ?? []).length > 0 ? <Sources sources={entry.sources!} /> : null}
-        {settled ? <ReadAloud agent={agent} entry={entry} /> : null}
-        {settled ? <FeedbackReasons agentId={agent.id} entry={entry} /> : null}
-        <MessageFooter agentId={agent.id} entry={entry} />
+        {settled ? <ReadAloud agent={agent} sessionId={at.sessionId} entry={entry} /> : null}
+        {settled ? <FeedbackReasons agentId={agent.id} sessionId={at.sessionId} entry={entry} /> : null}
+        <MessageFooter agentId={agent.id} sessionId={at.sessionId} entry={entry} />
       </div>
-      {settled ? <MessageToolbar agentId={agent.id} entry={entry} role="assistant" text={entry.content} container={container} votable /> : null}
+      {settled ? <MessageToolbar agentId={agent.id} sessionId={at.sessionId} threadable={at.threadable} entry={entry} role="assistant" text={entry.content} container={container} votable /> : null}
     </div>
   );
 }
@@ -636,7 +677,7 @@ function AttachmentView({ at, entry }: { at: Surroundings; entry: UserAttachment
           </button>
         )}
       </UserSide>
-      <MessageFooter agentId={at.agent.id} entry={entry} />
+      <MessageFooter agentId={at.agent.id} sessionId={at.sessionId} entry={entry} />
     </div>
   );
 }
@@ -662,8 +703,10 @@ function NoticeView({ entry }: { entry: NoticeEntry }) {
   );
 }
 
-function EventView({ entry }: { entry: EventEntry }) {
+function EventView({ at, entry }: { at: Surroundings; entry: EventEntry }) {
   const event = entry.event;
+  // A thread made from a message here: its card, which opens it; marking it finished is a line that does.
+  if (event.type === "task-changed") return <TaskCard agent={at.agent} event={event} />;
   const text =
     event.type === "automation-changed"
       ? `${event.action === "ran" ? "Ran" : event.action === "created" ? "Created" : event.action === "deleted" ? "Deleted" : "Updated"} automation “${event.automationName}”`
@@ -684,9 +727,9 @@ function SendMessageView({ at, entry }: { at: Surroundings; entry: SendMessageEn
         <Avatar shape={agent.avatarShape} color={agent.avatarColor} size={24} />
         <div className="message__body">
           <Markdown text={message.content} />
-          <MessageFooter agentId={agent.id} entry={entry} />
+          <MessageFooter agentId={agent.id} sessionId={at.sessionId} entry={entry} />
         </div>
-        <MessageToolbar agentId={agent.id} entry={entry} role="assistant" text={message.content} container={container} />
+        <MessageToolbar agentId={agent.id} sessionId={at.sessionId} threadable={at.threadable} entry={entry} role="assistant" text={message.content} container={container} />
       </div>
     );
   }
@@ -697,9 +740,9 @@ function SendMessageView({ at, entry }: { at: Surroundings; entry: SendMessageEn
         <div className="message__body">
           {entry.fromAgent != null ? <span className="message__author">{entry.fromAgent.name}</span> : null}
           <VisualizationCard message={message} />
-          <MessageFooter agentId={agent.id} entry={entry} />
+          <MessageFooter agentId={agent.id} sessionId={at.sessionId} entry={entry} />
         </div>
-        <MessageToolbar agentId={agent.id} entry={entry} role="assistant" text="" quote={message.title} container={container} />
+        <MessageToolbar agentId={agent.id} sessionId={at.sessionId} threadable={at.threadable} entry={entry} role="assistant" text="" quote={message.title} container={container} />
       </div>
     );
   }
@@ -711,14 +754,15 @@ function SendMessageView({ at, entry }: { at: Surroundings; entry: SendMessageEn
         <div className="message__body">
           {entry.fromAgent != null ? <span className="message__author">{entry.fromAgent.name}</span> : null}
           <PageCard agent={author ?? agent} message={message} />
-          <MessageFooter agentId={agent.id} entry={entry} />
+          <MessageFooter agentId={agent.id} sessionId={at.sessionId} entry={entry} />
         </div>
-        <MessageToolbar agentId={agent.id} entry={entry} role="assistant" text="" quote={message.title} container={container} />
+        <MessageToolbar agentId={agent.id} sessionId={at.sessionId} threadable={at.threadable} entry={entry} role="assistant" text="" quote={message.title} container={container} />
       </div>
     );
   }
-  // A group chat member's card is answered in that member's session, on its own entry.
-  const target: CardTarget = entry.forwarded != null ? { agentId: entry.forwarded.agentId, entryId: entry.forwarded.entryId, sessionId: entry.forwarded.sessionId } : { agentId: agent.id, entryId: entry.id };
+  // A group chat member's card is answered in that member's session, on its own entry; a thread's in the thread.
+  const target: CardTarget =
+    entry.forwarded != null ? { agentId: entry.forwarded.agentId, entryId: entry.forwarded.entryId, sessionId: entry.forwarded.sessionId } : { agentId: agent.id, entryId: entry.id, ...(at.sessionId !== MAIN_SESSION ? { sessionId: at.sessionId } : {}) };
   let card: ReactNode;
   if (message.type === "local-tool-permission" && message.ask.toolId === VAULT_PERMISSION_ID) card = <CredentialCard target={target} ask={message.ask} />;
   else if (message.type === "local-tool-permission") card = <PermissionCard target={target} ask={message.ask} />;
@@ -739,7 +783,7 @@ function SendMessageView({ at, entry }: { at: Surroundings; entry: SendMessageEn
 export interface CardTarget {
   agentId: string;
   entryId: string;
-  /** Another session than the main one: a group chat member's. */
+  /** Another session than the main one: a group chat member's, or a thread's. */
   sessionId?: string;
 }
 
@@ -773,7 +817,11 @@ function PermissionCard({ target, ask: fromBox }: { target: CardTarget; ask: Loc
     <div className={`permission-card${settled ? " permission-card--settled" : ""}${ask.risk === "dangerous" ? " permission-card--danger" : ""}`}>
       <div className="permission-card__head">
         <Icon name="shield" size={16} />
-        <span className="permission-card__title">{ask.title ?? ACTION_LABEL[ask.action]}</span>
+        <span className="permission-card__title">
+          {/* A subagent's card, copied into its parent's chat: the box names the subagent, which the daemon's copy doesn't know of. */}
+          {fromBox.subagent != null ? `${fromBox.subagent.title}: ` : ""}
+          {ask.title ?? ACTION_LABEL[ask.action]}
+        </span>
         {ask.risk != null && ask.risk !== "read-only" ? <span className={`risk risk--${ask.risk}`}>{ask.risk}</span> : null}
         {ask.machineLabel ? <span className="permission-card__machine">{ask.machineLabel}</span> : null}
       </div>
@@ -856,7 +904,7 @@ function WidgetCard({ target, entry }: { target: CardTarget; entry: SendMessageE
   );
 }
 
-function PendingRow({ agent, send }: { agent: AgentSummary; send: PendingSend }) {
+function PendingRow({ agent, sessionId, send }: { agent: AgentSummary; sessionId: string; send: PendingSend }) {
   const agentId = agent.id;
   return (
     <div className={`message message--user message--pending${send.state === "failed" ? " message--failed" : ""}`} data-row-key={send.clientNonce}>
@@ -879,7 +927,7 @@ function PendingRow({ agent, send }: { agent: AgentSummary; send: PendingSend })
           <button type="button" className="link-button" onClick={send.retry}>
             Retry
           </button>
-          <button type="button" className="link-button" onClick={() => discardPending(agentId, send.clientNonce)}>
+          <button type="button" className="link-button" onClick={() => discardPending(agentId, send.clientNonce, sessionId)}>
             Discard
           </button>
         </div>

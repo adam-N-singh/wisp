@@ -95,6 +95,7 @@ export function AgentDialog({ agentId }: { agentId?: string }) {
   const [color, setColor] = useState<AvatarColor>(existing?.avatarColor ?? AVATAR_COLORS[Math.floor(Math.random() * (AVATAR_COLORS.length - 1))]);
   const [model, setModel] = useState<ModelRef | null>(existing?.model ? parseModelRef(existing.model, modelSettings.get().defaultModel) : null);
   const [computer, setComputer] = useState<"local" | "cloud">(existing?.computer ?? "local");
+  const [subagentApprovals, setSubagentApprovals] = useState(existing?.backgroundSubagentApprovals === true);
   const [voiceId, setVoiceId] = useState<string | null>(existing?.voiceId ?? null);
   const [voiceSpeed, setVoiceSpeed] = useState(existing?.voiceSpeed ?? 1);
   const voiceCapabilities = useVoiceCapabilities(agentId ?? null);
@@ -115,7 +116,7 @@ export function AgentDialog({ agentId }: { agentId?: string }) {
       } else {
         await gateway.editAgent({ id, profile, editedFields: ["name", "description", "avatarShape", "avatarColor"] });
       }
-      const updated = await gateway.updateAgentConfig({ id, instructions: instructions.trim(), model: model != null ? formatModelRef(model) : null, computer });
+      const updated = await gateway.updateAgentConfig({ id, instructions: instructions.trim(), model: model != null ? formatModelRef(model) : null, computer, backgroundSubagentApprovals: subagentApprovals });
       if (updated != null) upsertAgent(updated);
       if (voiceId !== (existing?.voiceId ?? null) || voiceSpeed !== (existing?.voiceSpeed ?? 1)) await gateway.changeAgentVoice({ id, voiceId, voiceSpeed });
       // The model's provider and the voice decide who transcribes and speaks for it.
@@ -204,6 +205,18 @@ export function AgentDialog({ agentId }: { agentId?: string }) {
           </span>
         </div>
         <div className="field">
+          <span className="field__label">Subagents</span>
+          <div className="template-check">
+            <label className="template-check__row">
+              <input type="checkbox" checked={subagentApprovals} onChange={(event) => setSubagentApprovals(event.target.checked)} />
+              <span className="template-check__text">
+                <span className="template-check__title">Background subagents may ask for approval</span>
+                <span className="template-check__detail">Their approvals show in the chat, as those of a subagent it waits for do. Without this, what needs your approval fails in a background subagent.</span>
+              </span>
+            </label>
+          </div>
+        </div>
+        <div className="field">
           <span className="field__label">Voice</span>
           <VoicePicker capabilities={voiceCapabilities} voiceId={voiceId} speed={voiceSpeed} onVoice={setVoiceId} onSpeed={setVoiceSpeed} />
         </div>
@@ -237,7 +250,7 @@ export function DeleteAgentDialog({ agentId }: { agentId: string }) {
       <p className="muted">
         {agent?.isGroup === true
           ? "This removes the group chat and its conversation, and each bot’s conversation for it. The bots stay, with their own chats."
-          : "This removes the agent, its conversation, todos and automations. Files in its workspace folder stay on disk."}
+          : "This removes the agent, its conversation and threads, todos and automations. Files in its workspace folder stay on disk."}
       </p>
       <div className="modal__actions">
         <button type="button" className="button button--ghost" onClick={closeDialog}>

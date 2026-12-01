@@ -22,10 +22,11 @@ export interface OrderedStamp {
 }
 
 // ---- sessions ----------------------------------------------------------------
-// An agent has more than one conversation: its main one, the chat the user has with it, and one per
-// group chat it's in (`group:<roomId>`), later one per task thread (`task:<taskId>[:<parent>]`).
-// Memory, skills, apps, the workspace and the computer are the agent's; the run, a pending question
-// or approval, todos, the Claude Code session and turn numbers are each session's.
+// An agent has more than one conversation: its main one, the chat the user has with it, one per
+// group chat it's in (`group:<roomId>`), one per task thread (`task:<taskId>`) and one per subagent
+// (`task:<subagentId>:<parent>`, where the parent is the session that started it, "main" for the
+// main one). Memory, skills, apps, the workspace and the computer are the agent's; the run, a
+// pending question or approval, todos, the Claude Code session and turn numbers are each session's.
 
 /** The main session's id. */
 export const MAIN_SESSION = "";
@@ -41,6 +42,32 @@ export const groupSessionId = (roomId: AgentId) => `group:${roomId}`;
 /** The room a `group:<roomId>` session belongs to. */
 export function roomIdOf(sessionId: string): AgentId | null {
   return sessionId.startsWith("group:") && SESSION_ID.test(sessionId) ? sessionId.slice(6) : null;
+}
+
+export const taskSessionId = (taskId: string) => `task:${taskId}`;
+
+/** The task a `task:<taskId>` session belongs to (a thread has no parent session). */
+export function taskIdOf(sessionId: string): string | null {
+  return sessionId.startsWith("task:") && SESSION_ID.test(sessionId) && !sessionId.slice(5).includes(":") ? sessionId.slice(5) : null;
+}
+
+/** What a subagent's session id names its parent session by, for the main one (which has no id of its own). */
+const MAIN_PARENT = "main";
+
+/** A subagent's session: `task:<subagentId>:<parent>`, the parent being the session that started it. */
+export const subagentSessionId = (subagentId: string, parentSessionId: string) => `task:${subagentId}:${parentSessionId === MAIN_SESSION ? MAIN_PARENT : parentSessionId}`;
+
+/** The subagent a `task:<subagentId>:<parent>` session belongs to, and the session that started it. */
+export function subagentOf(sessionId: string): { subagentId: string; parentSessionId: string } | null {
+  if (!sessionId.startsWith("task:") || !SESSION_ID.test(sessionId)) return null;
+  const rest = sessionId.slice(5);
+  const split = rest.indexOf(":");
+  if (split < 0) return null;
+  const parent = rest.slice(split + 1);
+  const parentSessionId = parent === MAIN_PARENT ? MAIN_SESSION : parent;
+  // A subagent's parent is a conversation the user has: the main one, a thread or a group chat's (never another subagent).
+  if (parentSessionId !== MAIN_SESSION && roomIdOf(parentSessionId) == null && taskIdOf(parentSessionId) == null) return null;
+  return { subagentId: rest.slice(0, split), parentSessionId };
 }
 
 /** `transcript:<agentId>` for the main session, `transcript:<agentId>\0<sessionId>` for the others. */
@@ -135,6 +162,10 @@ export interface AgentSummary {
   sourceTemplate?: { shareId: string; version: number | null } | null;
   /** Background work of its still running (readAsyncTasks); the agent shows as working meanwhile. */
   asyncTaskCount?: number;
+  /** How many of `asyncTaskCount` are subagents (the rest are background commands). */
+  asyncSubagentCount?: number;
+  /** Its background subagents may ask for approval in the chat; without it, what needs approval fails in them. */
+  backgroundSubagentApprovals?: boolean;
 }
 
 /** Running a turn, or with background work still running: what the app shows as working. */
@@ -162,6 +193,43 @@ export function isSessionRunning(agent: Pick<AgentSummary, "isRunning" | "runnin
   return agent.runningSessionIds == null ? sessionId === MAIN_SESSION && agent.isRunning : agent.runningSessionIds.includes(sessionId);
 }
 
+// ---- task threads ---------------------------------------------------------------
+
+/**
+ * A task thread: a task and its `task:<id>` session in the same agent, made from
+ * a message in the agent's chat (makeThreadFromMessage). `unread*` name the thread's newest reply
+ * the user hasn't seen. Also the session, when it was made, the message it was made from and who
+ * wrote that, the main chat's card of it, and the session's live state (its run, what it's doing,
+ * what it waits for).
+ */
+export interface AgentTask {
+  id: string;
+  name: string;
+  description: string;
+  status: "open" | "done";
+  pinnedAtMs?: number;
+  subagentIds?: string[];
+  unreadAtMs?: number;
+  unreadEntryId?: string;
+  unreadPreview?: string;
+  updatedAtMs: number;
+  sessionId: string;
+  createdAtMs: number;
+  rootEntryId: string;
+  rootRole: "user" | "assistant";
+  cardEntryId?: string | null;
+  isRunning: boolean;
+  isComposingMessage?: boolean;
+  currentActivity?: CurrentActivity;
+  awaitingUserResponse?: AgentSummary["awaitingUserResponse"];
+}
+
+/** On "agent-threads": the agent's threads now. */
+export interface AgentTasksEvent {
+  agentId: AgentId;
+  tasks: AgentTask[];
+}
+
 // ---- transcript ---------------------------------------------------------------
 
 /** An emoji someone put on an entry. */
@@ -181,6 +249,11 @@ interface EntryBase {
   step: number;
   /** In the order they were added; `setReaction` adds one or takes it back. */
   reactions?: Reaction[];
+  /**
+   * In a task thread, a copy of the main chat's entry from when the thread was made: part of
+   * the thread's model conversation, not shown in it.
+   */
+  inherited?: true;
 }
 
 /** The reasons a Bad vote can give, as the feedback card offers them. */
@@ -311,7 +384,12 @@ export type TimelineEvent =
   | { type: "automation-changed"; action: "created" | "updated" | "deleted" | "ran"; automationId: string; automationName: string }
   | { type: "name-changed"; from: string; to: string }
   /** Bots joined or left a group chat (by name). */
-  | { type: "members-changed"; added: string[]; removed: string[] };
+  | { type: "members-changed"; added: string[]; removed: string[] }
+  /**
+   * A task thread was made from a message here ("created": the thread's card) or marked as finished
+   * ("done"). Renaming the thread changes these in place, and "updated" isn't posted.
+   */
+  | { type: "task-changed"; action: "created" | "done" | "updated"; taskId: string; taskName: string; taskDescription: string };
 
 export interface EventEntry extends EntryBase {
   kind: "event";
@@ -348,6 +426,10 @@ export interface LocalToolPermissionAsk {
   /** Risk rating and reasons from the command classifier. */
   risk?: Risk;
   reasons?: string[];
+  /**
+   * The subagent that asks, on its card's copy in the parent's chat: the card reads "{title}: …".
+   */
+  subagent?: { id: string; parentAgentId: AgentId; title: string; type: string };
 }
 
 /** An HTML fragment the agent showed (show_visualization), run in a sandboxed frame (src/shared/visualization.ts). */
@@ -434,7 +516,7 @@ export type ConversationOutlineItem = (
 
 /**
  * A change to a conversation's outline, on the "outline" channel. `agentId` names the conversation, as
- * `readOutline`'s `id` does; a subagent's would be its own.
+ * `readOutline`'s `id` does: an agent's main one, or a subagent's by its id.
  */
 export type ConversationOutlineEvent =
   | { type: "appended"; agentId: string; item: ConversationOutlineItem }
@@ -474,7 +556,8 @@ export interface MessageMatch extends ConversationMatch {
 
 /**
  * Background work an agent has running: background commands (`kind` "shell") on the user's PC or
- * the cloud computer. Only running tasks are listed.
+ * the cloud computer, and background subagents (`kind` "subagent", their `label` the subagent's
+ * title). Only running tasks are listed.
  */
 export interface AsyncTaskInfo {
   detail?: string;
@@ -495,6 +578,8 @@ export interface AsyncTaskInfo {
   computer?: "local" | "cloud";
   computerLabel?: string;
   outputPath?: string;
+  /** A subagent's id, which names its conversation (readOutline). */
+  subagentId?: string;
 }
 
 /** The agent's running tasks now, on the "background-work" channel. */
@@ -525,10 +610,14 @@ export interface EndedAsyncTask {
   label: string;
   labelKind?: AsyncTaskInfo["labelKind"];
   labelParams?: { id: string };
+  /** A command's whole line; a subagent's prompt. */
   command: string;
-  computer: "local" | "cloud";
-  computerLabel: string;
-  outputPath: string;
+  /** Where a command ran; a subagent ran in the box. */
+  computer?: "local" | "cloud";
+  computerLabel?: string;
+  outputPath?: string;
+  subagentType?: string;
+  subagentId?: string;
   status: Exclude<AsyncTaskOutput["status"], "running">;
   exitCode: number | null;
   startedAtMs: number;
@@ -547,6 +636,39 @@ export interface EndedAsyncTask {
 export interface StopAllAsyncTasksResult {
   stopped: string[];
   failed: Array<{ id: string; error: string }>;
+}
+
+// ---- subagents ------------------------------------------------------------------
+
+/** Where a subagent's run stands. */
+export type SubagentStatus = "aborted" | "done" | "error" | "running";
+
+/**
+ * One of an agent's subagents (`readSubagents`): a child loop the agent's `task`
+ * tool ran in a session of its own (src/box/subagents.ts), or one of Claude Code's own (its Task
+ * tool). `subagentId` names its conversation (readOutline). Also its session, the
+ * session that started it, whether it ran in the background, when it ended, and whether Claude
+ * Code ran it.
+ */
+export interface SubagentInfo {
+  freshUntilMs?: number;
+  startedAtMs: number;
+  status: SubagentStatus;
+  subagentId: string;
+  /** "general" or "explore"; a Claude Code subagent's own type ("general-purpose", …). */
+  subagentType: string;
+  title: string;
+  sessionId: string;
+  parentSessionId: string;
+  background: boolean;
+  endedAtMs?: number;
+  engine?: "claude-code";
+}
+
+/** On the "subagents" channel: the agent's subagents now. */
+export interface SubagentsEvent {
+  parentAgentId: AgentId;
+  subagents: SubagentInfo[];
 }
 
 // ---- todos, automations ---------------------------------------------------------

@@ -9,6 +9,13 @@
 // (dist/claude-bridge/main.cjs) that calls back into this box over HTTP:
 //   mcp__wisp__approve   is the --permission-prompt-tool; it becomes an approval card
 //   mcp__wisp__<tool>    runs one of the app's tools like any other tool call
+//
+// Claude Code's own subagents (its Task tool) get a conversation of their own (subagents.ts): the
+// stream messages that carry a Task call's id as their `parent_tool_use_id` are written there, and
+// the Task's result ends it. A background one's (`run_in_background`) Task result is its launch, and
+// the stream says nothing else of its end: it goes on until the run ends, done then unless a tool
+// call of its is still waiting. Results inside a subagent also settle the approval cards the bridge
+// made for its tools in the agent's own conversation.
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -42,6 +49,22 @@ export interface EngineHost {
   appTools(): Array<{ name: string; description: string; parameters: Record<string, unknown> }>;
   grant(key: string): "always" | "never" | null;
   setGrant(key: string, value: "always" | "never"): void;
+  /** Claude Code started one of its subagents (a Task call): a conversation of its own to write it into, or null to leave it inside its Task card. */
+  openSubagent?(toolUseId: string, input: Record<string, unknown>): SubagentWriter | null;
+}
+
+/** Where the stream parser writes a conversation: the run's own, or one of its subagents'. */
+type ParserHost = Pick<EngineHost, "newStep" | "beginReply" | "stream" | "commit" | "createToolEntry" | "finishToolEntry" | "notice" | "setActivity" | "setTodos"> & Pick<Partial<EngineHost>, "openSubagent">;
+
+/** A Claude Code subagent's conversation, written as its stream messages come in. */
+export interface SubagentWriter extends Omit<ParserHost, "openSubagent"> {
+  /**
+   * The subagent, as its approval cards name it. A `background` one (`run_in_background`) has its
+   * Task call answered at once, with its launch; it goes on until the run ends.
+   */
+  readonly subagent: { id: string; title: string; type: string; background?: boolean };
+  /** It ended: its Task call's result came back (its report), or the run ended first ("aborted", or a background one's "done"). */
+  end(status: "done" | "error" | "aborted", text: string): void;
 }
 
 export interface BridgeRegistry {
@@ -56,6 +79,8 @@ export interface BridgeRegistry {
 export interface BridgeRunState {
   step: number;
   toolEntries: Map<string, ToolCallEntry>;
+  /** Tool calls made inside one of Claude Code's subagents, by tool use id: the subagent, which their approval cards name. */
+  subagentTools?: Map<string, SubagentWriter["subagent"]>;
 }
 
 export interface ClaudeTurnInput {
@@ -204,24 +229,34 @@ export class ClaudeCodeEngine {
   }
 }
 
-/** Turns Claude Code's stream-json lines into transcript rows. */
+/** Turns Claude Code's stream-json lines into transcript rows: the run's, and its subagents' in theirs. */
 class StreamParser {
   sawResult = false;
   sessionMissing = false;
   private replies = new Map<string, { entry: MessageEntry; streamed: boolean }>();
   private current: string | null = null;
+  /** Its subagents under way, by their Task call's id: each one's own parser, over its conversation. */
+  private children = new Map<string, { parser: StreamParser; writer: SubagentWriter }>();
 
   constructor(
-    private readonly host: EngineHost,
+    private readonly host: ParserHost,
     private readonly state: BridgeRunState,
     private readonly outcome: ClaudeTurnOutcome,
   ) {}
 
   handle(message: any): void {
     if (message?.parent_tool_use_id != null) {
-      // Subagent traffic stays inside its Task card, except the results of its tools that asked for approval:
-      // the bridge gave those a card of their own (approveClaudeCodeRequest), which waits for its result.
+      // A subagent's traffic goes to its own conversation (without one, it stays inside its Task card). The results of its
+      // tools that asked for approval also settle the cards the bridge gave them here (approveClaudeCodeRequest).
       if (message.type === "user") this.settleToolResults(message.message);
+      const child = this.children.get(String(message.parent_tool_use_id));
+      if (child == null) return;
+      if (message.type === "assistant") {
+        for (const block of Array.isArray(message.message?.content) ? message.message.content : []) {
+          if (block?.type === "tool_use") (this.state.subagentTools ??= new Map()).set(String(block.id), child.writer.subagent);
+        }
+      }
+      child.parser.handle({ ...message, parent_tool_use_id: null });
       return;
     }
     switch (message?.type) {
@@ -303,6 +338,11 @@ class StreamParser {
       if (this.state.toolEntries.has(block.id)) continue;
       const entry = this.host.createToolEntry(this.state.step, name, summarize(name, input), String(block.id), input);
       this.state.toolEntries.set(String(block.id), entry);
+      // A subagent of its own: what it does goes to a conversation of its own.
+      if (name === "Task" || name === "Agent") {
+        const writer = this.host.openSubagent?.(String(block.id), input) ?? null;
+        if (writer != null) this.children.set(String(block.id), { parser: new StreamParser(writer, { step: 0, toolEntries: new Map() }, { sessionId: null, failed: null, text: "" }), writer });
+      }
       // Claude Code's own WebSearch reads as the provider searches do: "Searching the web".
       if (name === "WebSearch") this.host.setActivity({ kind: "searching", tool: "web_search", ...(typeof input.query === "string" && input.query.length > 0 ? { detail: input.query } : {}) });
       else this.host.setActivity({ kind: "tool", tool: name, detail: entry.summary });
@@ -311,6 +351,14 @@ class StreamParser {
 
   private onToolResults(message: any): void {
     this.settleToolResults(message);
+    // A Task call's result is its subagent's report: the subagent has ended. A background one's is its launch: it goes on.
+    for (const block of Array.isArray(message?.content) ? message.content : []) {
+      const child = block?.type === "tool_result" ? this.children.get(String(block.tool_use_id)) : undefined;
+      if (child == null || child.writer.subagent.background === true) continue;
+      this.children.delete(String(block.tool_use_id));
+      child.parser.finish();
+      child.writer.end(block.is_error === true ? "error" : "done", resultText(block.content));
+    }
     this.host.setActivity({ kind: "thinking" });
   }
 
@@ -338,6 +386,16 @@ class StreamParser {
     }
   }
 
+  /** A tool call it saw hasn't had its result. */
+  hasPendingTools(): boolean {
+    return [...this.state.toolEntries.values()].some((entry) => entry.status === "pending");
+  }
+
+  /** The text of its newest reply. */
+  lastReply(): string {
+    return [...this.replies.values()].map(({ entry }) => entry.content).findLast((text) => text.trim().length > 0) ?? "";
+  }
+
   private close(entry: MessageEntry): void {
     if (!entry.isStreaming) return;
     entry.isStreaming = false;
@@ -345,6 +403,15 @@ class StreamParser {
   }
 
   finish(): void {
+    // Subagents the run ended without a result from. A background one has no result to wait for (the stream has no
+    // other end of it): one with nothing left running has done, with its last reply as its report.
+    for (const { parser, writer } of this.children.values()) {
+      const settled = writer.subagent.background === true && !parser.hasPendingTools();
+      const said = parser.lastReply();
+      parser.finish();
+      writer.end(settled ? "done" : "aborted", settled ? said : "");
+    }
+    this.children.clear();
     for (const { entry } of this.replies.values()) this.close(entry);
     for (const entry of this.state.toolEntries.values()) {
       if (entry.status === "pending") this.host.finishToolEntry(entry, "failed", entry.detail?.output ?? "", "Interrupted.");
@@ -433,7 +500,9 @@ export async function approveClaudeCodeRequest(
     entry = host.createToolEntry(state.step, toolName, summarize(toolName, input), toolUseId ?? `approval_${randomUUID()}`, input);
     if (toolUseId != null) state.toolEntries.set(toolUseId, entry);
   }
-  const resolution = await host.requestApproval(entry, ask);
+  // A tool one of its subagents calls: the card names the subagent.
+  const subagent = toolUseId != null ? state.subagentTools?.get(toolUseId) : undefined;
+  const resolution = await host.requestApproval(entry, subagent != null ? { ...ask, subagent: { id: subagent.id, parentAgentId: host.agentId, title: subagent.title, type: subagent.type } } : ask);
   if (resolution === "always" || resolution === "never") host.setGrant(grantKey, resolution);
   if (resolution === "allow-once" || resolution === "always") return { behavior: "allow", updatedInput: input };
   return { behavior: "deny", message: "The user denied this action. Don't retry it; explain or suggest an alternative." };

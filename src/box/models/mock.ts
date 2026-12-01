@@ -5,6 +5,8 @@
 //                                  activity, a cited reply and its sources, no network
 //   "/echo <text>"              -> streams the text back as its reply, word by word
 //                                  (Markdown, math and diagrams to look at in the app)
+//   "/wait <ms> <text>"         -> waits that long (a minute at most, or until stopped), then
+//                                  streams the text back (a subagent that takes a while)
 //   anything else               -> streams an acknowledgement word by word
 // In a group chat (src/box/rooms.ts) the message is the room's new messages, one per line after
 // its author: the mock takes the person's newest line, without its @mentions, as what was said to
@@ -68,6 +70,16 @@ export async function* streamMock(request: ModelRequest, model?: Extract<Resolve
   const echoMatch = /^\/echo\s+([\s\S]+)$/.exec(prompt);
   if (echoMatch != null) {
     yield* streamWords(echoMatch[1], request.signal);
+    yield { type: "done", finishReason: "stop" };
+    return;
+  }
+  const waitMatch = /^\/wait\s+(\d+)\s*([\s\S]*)$/.exec(prompt);
+  if (waitMatch != null) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, Math.min(Number(waitMatch[1]), 60_000));
+      request.signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+    });
+    yield* streamWords(waitMatch[2].trim() || "Done waiting.", request.signal);
     yield { type: "done", finishReason: "stop" };
     return;
   }

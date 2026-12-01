@@ -1,5 +1,6 @@
 // The page stage: a page the agent wrote, open on the main stage with the agent's chat beside it
-// as a companion column (at least 424 px).
+// as a companion column (at least 424 px), or the task thread it was opened from (its own
+// transcript and message box).
 // Where there's no room for both, the page takes the stage and a Chat button swaps to the chat. Esc
 // leaves the editor, then an older revision, then closes the stage.
 //
@@ -38,6 +39,7 @@ import { Menu } from "./AgentMenu";
 import { CanvasStage } from "./CanvasStage";
 import { Icon } from "./icons";
 import { Markdown } from "./Markdown";
+import { TaskThreadView } from "./TaskThreadView";
 import { ThreadView } from "./ThreadView";
 import { timestampLabel } from "./time";
 
@@ -45,7 +47,8 @@ import { timestampLabel } from "./time";
  * The companion chat beside the page; below twice the chat's least width the page takes the stage.
  * In a group chat the page is a member's: the chat is the room's, and the page says who wrote it.
  */
-export function PageWorkspace({ agent, open }: { agent: AgentSummary; open: OpenPage }) {
+/** `taskId`: the agent's thread open in place of its chat, which stays beside the page instead of the chat. */
+export function PageWorkspace({ agent, open, taskId = null }: { agent: AgentSummary; open: OpenPage; taskId?: string | null }) {
   useStore(roster); // the writer's name
   const writer = open.agentId === agent.id ? agent : (getAgent(open.agentId) ?? agent);
   const container = useRef<HTMLDivElement>(null);
@@ -94,7 +97,7 @@ export function PageWorkspace({ agent, open }: { agent: AgentSummary; open: Open
             <Icon name="chevronLeft" size={14} /> Back to the page
           </button>
         ) : null}
-        <ThreadView agent={agent} companion />
+        {taskId != null ? <TaskThreadView key={taskId} agent={agent} taskId={taskId} companion /> : <ThreadView agent={agent} companion />}
       </div>
       {!narrow && width > 0 ? (
         <div

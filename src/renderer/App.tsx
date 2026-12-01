@@ -1,4 +1,4 @@
-// App shell: title bar, sidebar, thread or settings (or a page on the page stage beside the thread), info pane, dialogs, keyboard shortcuts.
+// App shell: title bar, sidebar, the agent's chat, one of its task threads or settings (or a page on the page stage beside the chat), info pane, dialogs, keyboard shortcuts.
 import { useEffect } from "react";
 import { desktop, main } from "./bridge";
 import { AgentDialog, DeleteAgentDialog } from "./components/AgentDialog";
@@ -16,6 +16,8 @@ import { Palette } from "./components/Palette";
 import { SettingsView } from "./components/SettingsView";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { Sidebar } from "./components/Sidebar";
+import { TaskThreadView } from "./components/TaskThreadView";
+import { DeleteTaskDialog, RenameTaskDialog } from "./components/Threads";
 import { ThreadView } from "./components/ThreadView";
 import { MOD_LABEL, onShortcutKeyDown, onShortcutKeyUp, openPalette } from "./shortcuts";
 import { app, openDialog, openSettings, restoreSelection, selectAgent, type SettingsSection } from "./store/app";
@@ -29,6 +31,8 @@ import { useStore } from "./store/store";
 import { startOutlines } from "./store/outline";
 import { stage, startPages } from "./store/pages";
 import { startAsyncTasks } from "./store/async-tasks";
+import { startSubagents } from "./store/subagents";
+import { startTasks } from "./store/tasks";
 import { startTranscripts } from "./store/transcripts";
 import { Modal } from "./components/AgentDialog";
 import { CHATGPT_USAGE_URL } from "../shared/model";
@@ -67,6 +71,8 @@ export function App() {
     startOutlines();
     startPages();
     startAsyncTasks();
+    startSubagents();
+    startTasks();
     startAgentData();
     startModels();
     startCloud();
@@ -119,7 +125,10 @@ export function App() {
           {state.view === "settings" ? (
             <SettingsView />
           ) : agent != null && page != null ? (
-            <PageWorkspace agent={agent} open={page} />
+            // Beside the thread it was opened from, when one is open in the chat's place.
+            <PageWorkspace agent={agent} open={page} taskId={agent.isGroup ? null : state.taskId} />
+          ) : agent != null && state.taskId != null && !agent.isGroup ? (
+            <TaskThreadView key={state.taskId} agent={agent} taskId={state.taskId} />
           ) : agent != null ? (
             <ThreadView agent={agent} />
           ) : (
@@ -144,10 +153,12 @@ export function App() {
       {state.dialog?.kind === "palette" ? <Palette mode={state.dialog.mode} /> : null}
       {state.dialog?.kind === "shortcuts" ? <ShortcutsDialog /> : null}
       {state.dialog?.kind === "connect-apps" ? <ConnectApps appId={state.dialog.appId} serverId={state.dialog.serverId} tab={state.dialog.tab} /> : null}
-      {state.dialog?.kind === "outline" ? <Outline agentId={state.dialog.agentId} /> : null}
+      {state.dialog?.kind === "outline" ? <Outline agentId={state.dialog.agentId} conversationId={state.dialog.conversationId} /> : null}
       {state.dialog?.kind === "background-work" ? <AsyncTasksPanel agentId={state.dialog.agentId} /> : null}
       {state.dialog?.kind === "share-template" ? <ShareTemplateDialog key={state.dialog.agentId} agentId={state.dialog.agentId} /> : null}
       {state.dialog?.kind === "add-bot" ? <AddBotDialog key={JSON.stringify(state.dialog.source ?? null)} source={state.dialog.source} sourceLabel={state.dialog.sourceLabel} /> : null}
+      {state.dialog?.kind === "rename-task" ? <RenameTaskDialog agentId={state.dialog.agentId} taskId={state.dialog.taskId} /> : null}
+      {state.dialog?.kind === "delete-task" ? <DeleteTaskDialog agentId={state.dialog.agentId} taskId={state.dialog.taskId} /> : null}
       <ChatGptWelcome />
     </div>
   );

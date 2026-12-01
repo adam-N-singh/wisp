@@ -49,6 +49,8 @@ async function roomSetup(
     deadlineMs?: number;
     callLocalTool?: (call: LocalToolCall) => ToolResult;
     asyncTasks?: boolean;
+    /** What the PC answers a background command's stop with (no daemon by default). */
+    controlLocal?: (request: { shellId: number; action: string }) => ToolResult;
     /** The box's model settings, in place of the scripted model's (null: none configured). */
     models?: () => BoxModelConfig | null;
     claudeCode?: ClaudeCodeEngine;
@@ -69,7 +71,7 @@ async function roomSetup(
           emit: () => undefined,
           patchAgent: (agentId, patch) => harness.patchAgent(agentId, patch),
           ended: (record, text, wake) => harness.notifyQuietly(record.agentId, text, wake, record.sessionId ?? MAIN_SESSION),
-          controlLocal: async () => ({ kind: "error", message: "no daemon" }),
+          controlLocal: async (request) => options.controlLocal?.(request) ?? { kind: "error", message: "no daemon" },
           localHost: () => "test-pc",
           cloud: null,
           log: () => undefined,
@@ -110,6 +112,7 @@ async function roomSetup(
     emit: (channel, payload) => events.push({ channel, payload: structuredClone(payload) }),
     log: () => undefined,
     deadlineMs: options.deadlineMs,
+    sessionDeleted: (agentId, sessionId) => tasks?.forgetSession(agentId, sessionId),
   });
   after(async () => {
     tasks?.stop();
@@ -479,6 +482,45 @@ test("a background command a member starts in a room tells that member's room se
   assert.match(told?.kind === "message" ? told.content : "", /\[Background command 4242/);
   assert.deepEqual(store.entries("atlas"), [], "Atlas's own chat wasn't told or woken");
   assert.equal(store.getAgent(room.id)!.lastTurnSettlement?.outcome, "success", "the person's message's settlement stays");
+});
+
+test("deleting a room stops the background commands its members started there; when one ends anyway, a member's own chat hears nothing and runs no turn", async () => {
+  const running: BackgroundShellStatus = { id: 4343, agentId: "atlas", command: "npm run dev", cwd: "/home/test/workspaces/atlas", pid: 7002, logPath: "/tmp/4343.txt", state: "running", exitCode: null, startedAt: Date.now(), endedAt: null, origin: "spawned" };
+  const stops: number[] = [];
+  const { say, settled, store, harness, room, rooms, tasks, model, posts } = await roomSetup(
+    (request, name) => {
+      if (request.lastUser.includes("[Background command")) return { text: "The server is up." };
+      if (request.afterTools) return { text: "Started it." };
+      return name === "Atlas" && lastSaid(request).includes("server") ? { toolCalls: [{ id: "call_dev", name: "run_shell", args: { command: "npm run dev", background: true } }] } : { text: "[pass]" };
+    },
+    {
+      asyncTasks: true,
+      callLocalTool: (call) => (call.args.background === true ? { kind: "ok", output: "Started background command 4343.", task: running } : { kind: "error", message: "no" }),
+      // The PC is offline: the stop doesn't reach the command, which goes on and ends later by itself.
+      controlLocal: (request) => {
+        if (request.action === "stop") stops.push(request.shellId);
+        return { kind: "error", message: "The PC isn't connected." };
+      },
+    },
+  );
+  say("@Atlas start the dev server");
+  await settled("Atlas's turn");
+  assert.deepEqual(posts(), ["Atlas: Started it."]);
+  assert.equal(store.tasks().find((task) => task.key === "local:4343")?.sessionId, groupSessionId(room.id));
+  const requests = model!.requests.length;
+
+  // Deleted as the box does (host.ts removeAgents).
+  rooms.deleteRoom(room.id);
+  harness.interrupt(room.id);
+  store.deleteAgent(room.id);
+  await until(() => stops.includes(4343), 5_000, "the stop sent to the PC");
+  await new Promise((resolve) => setTimeout(resolve, 20)); // its refusal
+  tasks!.noteShell("local", { ...running, state: "succeeded", exitCode: 0, endedAt: Date.now() }, "test-pc");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(store.tasks().find((task) => task.key === "local:4343")?.status, "succeeded", "it's in the Ended list");
+  assert.deepEqual(store.entries("atlas"), [], "no hidden note in Atlas's own chat");
+  assert.equal(model!.requests.length, requests, "and no turn about a command its chat never started");
+  assert.deepEqual(store.sessionIds("atlas"), [], "nor the room session made again");
 });
 
 test("a page a member writes in a room shows its card in the room; an edit from the member's own chat posts a card there; every card follows the page", async () => {

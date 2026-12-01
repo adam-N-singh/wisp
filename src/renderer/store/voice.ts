@@ -4,7 +4,7 @@
 // any attachment. One thing plays at a time: starting a memo stops a reply being read, and back.
 import { useEffect } from "react";
 import type { StagedAttachment } from "../../shared/edges";
-import type { AgentSummary, SpokenAudio, VoiceCapabilities, VoiceTranscription } from "../../shared/model";
+import { type AgentSummary, MAIN_SESSION, type SpokenAudio, type VoiceCapabilities, type VoiceTranscription } from "../../shared/model";
 import { desktop, gateway, main } from "../bridge";
 import { modelSettings } from "./models";
 import { readSlice, sliceKey, writeSlice } from "./slices";
@@ -236,6 +236,8 @@ export function setMemoSpeed(rate: number): void {
 // ---- reading replies aloud ------------------------------------------------------------------
 
 export interface ReadingAloud {
+  /** `readAloudKey`: the reply's agent, conversation and entry (entry ids repeat across conversations). */
+  key: string;
   agentId: string;
   entryId: string;
   state: "loading" | "playing";
@@ -243,8 +245,11 @@ export interface ReadingAloud {
   parts: number | null;
 }
 
+/** A reply, as reading aloud tells it from the others: entry ids repeat across agents and their conversations. */
+export const readAloudKey = (agentId: string, entryId: string, sessionId: string = MAIN_SESSION) => `${agentId}\u0000${sessionId}\u0000${entryId}`;
+
 export const readingAloud = new Store<ReadingAloud | null>(null);
-/** Why reading a reply failed, by entry id. */
+/** Why reading a reply failed, by `readAloudKey`. */
 export const readAloudErrors = new Store<Record<string, string>>({});
 
 let reading = 0;
@@ -284,15 +289,16 @@ function playClip(clip: SpokenAudio, rate: number): Promise<void> {
   });
 }
 
-/** Reads an assistant reply aloud in the agent's voice, part by part, fetching the next part while one plays. */
-export async function readAloud(agent: AgentSummary, entryId: string): Promise<void> {
+/** Reads an assistant reply aloud in the agent's voice, part by part, fetching the next part while one plays. `sessionId`: one of its threads. */
+export async function readAloud(agent: AgentSummary, entryId: string, sessionId: string = MAIN_SESSION): Promise<void> {
   stopReadingAloud();
   const session = ++reading;
   claimPlayback(stopReadingAloud);
-  readAloudErrors.set(({ [entryId]: _old, ...rest }) => rest);
-  readingAloud.set({ agentId: agent.id, entryId, state: "loading", part: 0, parts: null });
+  const key = readAloudKey(agent.id, entryId, sessionId);
+  readAloudErrors.set(({ [key]: _old, ...rest }) => rest);
+  readingAloud.set({ key, agentId: agent.id, entryId, state: "loading", part: 0, parts: null });
   const fetchPart = (part: number) => {
-    const request = gateway.speakMessage({ agentId: agent.id, entryId, part });
+    const request = gateway.speakMessage({ agentId: agent.id, entryId, part, ...(sessionId !== MAIN_SESSION ? { sessionId } : {}) });
     request.catch(() => undefined); // awaited below; a stop before then shouldn't log
     return request;
   };
@@ -302,13 +308,13 @@ export async function readAloud(agent: AgentSummary, entryId: string): Promise<v
       const clip: SpokenAudio = await next;
       if (session !== reading) return;
       next = clip.part + 1 < clip.parts ? fetchPart(clip.part + 1) : null;
-      readingAloud.set({ agentId: agent.id, entryId, state: "playing", part: clip.part, parts: clip.parts });
+      readingAloud.set({ key, agentId: agent.id, entryId, state: "playing", part: clip.part, parts: clip.parts });
       await playClip(clip, agent.voiceSpeed ?? 1);
       if (session !== reading) return;
-      if (next != null) readingAloud.set({ agentId: agent.id, entryId, state: "loading", part: clip.part + 1, parts: clip.parts });
+      if (next != null) readingAloud.set({ key, agentId: agent.id, entryId, state: "loading", part: clip.part + 1, parts: clip.parts });
     }
   } catch (error) {
-    if (session === reading) readAloudErrors.set((state) => ({ ...state, [entryId]: reason(error) }));
+    if (session === reading) readAloudErrors.set((state) => ({ ...state, [key]: reason(error) }));
   } finally {
     if (session === reading) {
       readingAloud.set(null);

@@ -16,12 +16,16 @@ import {
   PROVIDER_IDS,
   type AgentMemory,
   type AgentSummary,
+  type AgentTask,
+  type AgentTasksEvent,
   type AgentTodo,
   type AsyncTaskInfo,
   type AsyncTaskOutput,
   type AsyncTasksEvent,
   type EndedAsyncTask,
   type StopAllAsyncTasksResult,
+  type SubagentInfo,
+  type SubagentsEvent,
   type Automation,
   type ClaudeCodeStatus,
   type CloudComputerStatus,
@@ -56,10 +60,10 @@ import {
 } from "./model";
 
 const agentId = z.string().min(1).max(200);
-/** An agent's conversation now; a subagent's has an id of its own. */
+/** An agent's main conversation, by the agent's id, or a subagent's, by its own. */
 const conversationId = z.string().min(1).max(200);
 const entryId = z.string().min(1).max(200);
-/** One of an agent's conversations: "" (or none) is its main one, `group:<roomId>` a group chat's (model.ts). */
+/** One of an agent's conversations: "" (or none) is its main one, `group:<roomId>` a group chat's, `task:<id>` a thread's, `task:<id>:<parent>` a subagent's (model.ts). */
 const sessionId = z.string().max(320).refine(isSessionId, { message: "Not a session id." });
 const mcpServerId = z.string().min(1).max(200);
 const mcpAccountKey = z.string().max(40);
@@ -83,6 +87,8 @@ const skillSpec = z.object({
 const skillId = z.string().min(1).max(200);
 const memoryId = z.string().min(1).max(200);
 const asyncTaskId = z.string().min(1).max(200);
+/** A task thread's id: its session is `task:<id>`. */
+const taskId = z.string().regex(/^[\w-]{1,100}$/);
 const marketplaceName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 /** `<plugin>@<marketplace>`. */
 const pluginId = z.string().max(260).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/);
@@ -445,6 +451,7 @@ export const gatewayEdge = defineEdge("gateway", {
         isPinned: z.boolean().optional(),
         computer: z.enum(["local", "cloud"]).optional(),
         memoryReview: z.boolean().optional(),
+        backgroundSubagentApprovals: z.boolean().optional(),
       }),
     ),
     /**
@@ -504,7 +511,7 @@ export const gatewayEdge = defineEdge("gateway", {
     findAcrossAgents: method<MessageMatch[]>().args(z.object({ query: z.string().min(1).max(500), limit: z.number().int().min(1).max(200).optional() })),
     /**
      * The whole conversation as an outline ("Show full conversation"); "outline" events keep it live.
-     * `id` names the conversation: an agent's (a subagent's would be its own).
+     * `id` names the conversation: an agent's main one, or a subagent's by its id.
      */
     readOutline: method<ConversationOutlineItem[]>().args(z.object({ id: conversationId })),
     /** A tool call's arguments and output, which outline items leave out; `entryId` is the item's id. */
@@ -512,6 +519,26 @@ export const gatewayEdge = defineEdge("gateway", {
 
     /** `sessionId` gives another session's (each keeps its own). */
     readAgentTodos: method<AgentTodo[]>().args(z.object({ id: agentId, sessionId: sessionId.optional() })),
+    /**
+     * A task thread from a message in the agent's chat: the chat up to that message becomes the
+     * thread's (`task:<id>`) hidden context, and the chat gets the thread's card (a `task-changed`
+     * entry). Returns the new thread. Entry ids repeat across sessions: `sessionId` names the
+     * conversation the entry is in, and only the chat's ("") is taken.
+     */
+    makeThreadFromMessage: method<AgentTask>().args(z.object({ agentId, entryId, sessionId: sessionId.optional() })),
+    /** The agent's threads: pinned ones first, then open ones, each newest first. "agent-threads" events keep them live. */
+    readAgentThreads: method<AgentTask[]>().args(z.object({ agentId })),
+    /** "Mark as finished": the thread leaves the sidebar, and the chat's next turn is told it finished. */
+    finishThread: method<AgentTask[]>().args(z.object({ agentId, taskId })),
+    /** The user has seen the thread up to this entry. */
+    markThreadRead: method<AgentTask[]>().args(z.object({ agentId, entryId, taskId })),
+    changeThreadPinned: method<AgentTask[]>().args(z.object({ agentId, isPinned: z.boolean(), taskId })),
+    /** Names the thread; its cards in the chat follow. */
+    retitleThread: method<AgentTask[]>().args(z.object({ agentId, taskId, name: z.string().trim().min(1).max(120) })),
+    /** Deletes the thread and its conversation; its card in the chat stays, as a record. */
+    removeThread: method<AgentTask[]>().args(z.object({ agentId, taskId })),
+    /** Every agent's threads, by agent (agents with none left out), for the sidebar's thread rows. */
+    allAgentThreads: method<Record<string, AgentTask[]>>().args(z.object({})),
     /** The agent's background work that is still running ("Async tasks"); "background-work" events keep it live. */
     readAsyncTasks: method<AsyncTaskInfo[]>().args(z.object({ id: agentId })),
     /** Stops one of them (a background command, with every process it started). */
@@ -522,6 +549,8 @@ export const gatewayEdge = defineEdge("gateway", {
     getEndedAsyncTasks: method<EndedAsyncTask[]>().args(z.object({ id: agentId, limit: z.number().int().min(1).max(50).optional() })),
     /** Stops every one of its running tasks, each told to the agent as one Stop is (without waking it). */
     cancelAllAsyncTasks: method<StopAllAsyncTasksResult>().args(z.object({ id: agentId })),
+    /** The agent's subagents, oldest first: those its `task` tool ran, and Claude Code's own. "subagents" events keep them live. */
+    readSubagents: method<SubagentInfo[]>().args(z.object({ id: agentId })),
     listAgentAutomations: method<Automation[]>().args(z.object({ id: agentId })),
     addAgentAutomation: method<Automation[]>().args(z.object({ id: agentId, spec: automationSpec })),
     editAgentAutomation: method<Automation[]>().args(z.object({ id: agentId, automationId: z.string().min(1), spec: automationSpec })),
@@ -667,8 +696,8 @@ export const gatewayEdge = defineEdge("gateway", {
     sampleVoice: method<{ audioBase64: string; mimeType: string }>().args(z.object({ voiceId: z.string().min(1).max(200), greetingId: z.string().max(100) })),
     /** What speech the box can do now, for this agent's provider and voice, and the voices to pick from. */
     getVoiceCapabilities: method<VoiceCapabilities>().args(z.object({ agentId: agentId.optional() })),
-    /** One part of an assistant reply read aloud in the agent's voice; a reply is cut into the same parts every time. */
-    speakMessage: method<SpokenAudio>().args(z.object({ agentId, entryId, part: z.number().int().min(0).max(100).optional() })),
+    /** One part of an assistant reply (in the conversation `sessionId` names) read aloud in the agent's voice; a reply is cut into the same parts every time. */
+    speakMessage: method<SpokenAudio>().args(z.object({ agentId, entryId, part: z.number().int().min(0).max(100).optional(), sessionId: sessionId.optional() })),
 
     /**
      * Documents agents write (create_document), opened on the page stage. `readPage` gives the
@@ -707,7 +736,9 @@ export const gatewayEdge = defineEdge("gateway", {
     outline: event<ConversationOutlineEvent>(),
     /** `sessionId` when they're a session's other than the main one. */
     todos: event<{ agentId: string; sessionId?: string; todos: AgentTodo[] }>(),
+    "agent-threads": event<AgentTasksEvent>(),
     "background-work": event<AsyncTasksEvent>(),
+    subagents: event<SubagentsEvent>(),
     automations: event<{ agentId: string; automations: Automation[] }>(),
     skills: event<{ agentId: string; skills: Skill[] }>(),
     memories: event<{ agentId: string; memories: AgentMemory[] }>(),

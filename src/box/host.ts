@@ -34,6 +34,7 @@ import {
   skillCommand,
   type SkillImportEvent,
   type SpokenAudio,
+  subagentOf,
   type TranscriptEntry,
 } from "../shared/model";
 import {
@@ -55,7 +56,7 @@ import {
 import { AsyncTaskError, AsyncTasks } from "./async-tasks";
 import { approveClaudeCodeRequest, type BridgeRunState, ClaudeCodeEngine, type EngineHost } from "./claude-code";
 import { CloudComputer } from "./cloud-computer";
-import { Harness, type LocalToolCall, publicEntry } from "./harness";
+import { Harness, type LocalToolCall, publicEntry, type SessionHooks } from "./harness";
 import { bearerMatches, CommandError, isInside, openSse, readBody, readJson, sendJson as json } from "./http";
 import { isSecureEndpoint } from "../shared/mcp-oauth";
 import { GITHUB_HOSTS, type MarketplaceHosts } from "./marketplace";
@@ -71,6 +72,7 @@ import { RoomError, Rooms } from "./rooms";
 import { buildAutomation, Scheduler } from "./scheduler";
 import { buildSkill, fetchSkillText, skillFromMarkdown } from "./skills";
 import { BoxStore } from "./store";
+import { ThreadError, Threads } from "./threads";
 import { greetingText, speakableText, speaker, speechConnections, speechParts, synthesize, transcribe, voiceCapabilities, VoiceError } from "./voice";
 
 export interface BoxHostOptions {
@@ -269,8 +271,13 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     store,
     emit: broadcast,
     patchAgent: (agentId, patch) => harness.patchAgent(agentId, patch),
-    // The session that started it hears how it ended (a group chat member's, in its room).
-    ended: (record, text, wake) => harness.notifyQuietly(record.agentId, text, wake, record.sessionId ?? MAIN_SESSION),
+    // The session that started it hears how it ended (a group chat member's, in its room). A deleted
+    // session's commands (a thread's, or a member's in a deleted room) tell no one: not the agent's
+    // chat, which never started them.
+    ended: (record, text, wake) => {
+      if (record.sessionId != null && record.sessionId !== MAIN_SESSION && !store.sessionIds(record.agentId).includes(record.sessionId)) return;
+      harness.notifyQuietly(record.agentId, text, wake, record.sessionId ?? MAIN_SESSION);
+    },
     controlLocal,
     localHost: () => (localExec?.stream != null ? (localExec.machine?.hostname ?? localExec.label) : null),
     cloud,
@@ -291,13 +298,15 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     cloud,
     cloudConfig: () => config?.cloud ?? null,
     asyncTasks,
-    // Members' room sessions (rooms.ts); the hooks run only once the box is serving.
+    // Members' room sessions (rooms.ts) and threads' sessions (threads.ts); the hooks run only once the box is serving.
     sessions: {
-      instructions: (agentId, sessionId) => rooms.hooks.instructions?.(agentId, sessionId) ?? null,
-      live: (agentId, sessionId, live) => rooms.hooks.live?.(agentId, sessionId, live),
-      entry: (agentId, sessionId, entry) => rooms.hooks.entry?.(agentId, sessionId, entry),
-      activity: (agentId, sessionId, payload) => rooms.hooks.activity?.(agentId, sessionId, payload),
-      wake: (agentId, sessionId) => rooms.hooks.wake?.(agentId, sessionId) ?? false,
+      instructions: (agentId, sessionId) => sessionHooks(sessionId)?.instructions?.(agentId, sessionId) ?? null,
+      live: (agentId, sessionId, live) => sessionHooks(sessionId)?.live?.(agentId, sessionId, live),
+      entry: (agentId, sessionId, entry) => sessionHooks(sessionId)?.entry?.(agentId, sessionId, entry),
+      activity: (agentId, sessionId, payload) => sessionHooks(sessionId)?.activity?.(agentId, sessionId, payload),
+      wake: (agentId, sessionId) => sessionHooks(sessionId)?.wake?.(agentId, sessionId) ?? false,
+      settled: (agentId, sessionId) => sessionHooks(sessionId)?.settled?.(agentId, sessionId),
+      subagents: (agentId, sessionId) => sessionHooks(sessionId)?.subagents?.(agentId, sessionId),
     },
     emit: broadcast,
     log,
@@ -309,8 +318,21 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     newRow: (input) => newAgent(input),
     emit: broadcast,
     log,
+    sessionDeleted: (agentId, sessionId) => asyncTasks.forgetSession(agentId, sessionId),
   });
+  // Task threads: each a `task:<id>` session made from a message in the agent's chat.
+  const threads = new Threads({
+    store,
+    harness: () => harness,
+    emit: broadcast,
+    sessionDeleted: (agentId, sessionId) => asyncTasks.forgetSession(agentId, sessionId),
+    subagentIds: (agentId, sessionId) => harness.subagents.idsOf(agentId, sessionId),
+  });
+  // Subagents' sessions (`task:<id>:<parent>`) have the harness's own hooks (subagents.ts); a thread's are threads'.
+  const sessionHooks = (sessionId: string): SessionHooks | undefined => (sessionId.startsWith("group:") ? rooms.hooks : sessionId.startsWith("task:") ? threads.hooks : undefined);
   asyncTasks.start();
+  // Background subagents a restart aborted tell their parents now.
+  harness.subagents.start();
   const emitAutomations =(agentId: string) => broadcast("automations", { agentId, automations: store.listAutomations(agentId) });
   const emitSkills = (agentId: string) => broadcast("skills", { agentId, skills: store.listSkills(agentId) });
   const emitMemories = (agentId: string) => broadcast("memories", { agentId, memories: store.listMemories(agentId) });
@@ -394,6 +416,13 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     if (agent == null) throw new CommandError(404, `No agent ${id}`, "message.no-agent");
     return agent;
   };
+  /** The conversation an outline names: an agent's main one, by its id, or a subagent's, by its own. */
+  const requireConversation = (id: string): { agentId: string; sessionId: string } => {
+    if (store.getAgent(id) != null) return { agentId: id, sessionId: MAIN_SESSION };
+    const subagent = harness.subagents.find(id);
+    if (subagent == null) throw new CommandError(404, `No agent ${id}`, "send/agent-unavailable");
+    return subagent;
+  };
   /** An agent that isn't a group chat: a room has no skills, automations or template of its own. */
   const requireBot = (id: string, what: string) => {
     const agent = requireAgent(id);
@@ -407,6 +436,15 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     } catch (error) {
       if (!(error instanceof RoomError)) throw error;
       throw new CommandError(error.code === "missing" ? 404 : 400, error.message, error.code === "missing" ? "group/not-found" : "group/refused");
+    }
+  };
+  /** A task thread call; its refusals are for the user. */
+  const threadCall = <T>(run: () => T): T => {
+    try {
+      return run();
+    } catch (error) {
+      if (!(error instanceof ThreadError)) throw error;
+      throw new CommandError(error.code === "missing" ? 404 : 400, error.message, error.code === "missing" ? "thread.not-found" : "thread.refused");
     }
   };
 
@@ -625,7 +663,7 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       }
       return next;
     },
-    updateAgentConfig: ({ id, instructions, model, isPinned, computer, memoryReview }) => {
+    updateAgentConfig: ({ id, instructions, model, isPinned, computer, memoryReview, backgroundSubagentApprovals }) => {
       requireAgent(id);
       return harness.patchAgent(id, {
         ...(instructions != null ? { instructions } : {}),
@@ -633,6 +671,7 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
         ...(isPinned != null ? { isPinned } : {}),
         ...(computer != null ? { computer } : {}),
         ...(memoryReview != null ? { memoryReview } : {}),
+        ...(backgroundSubagentApprovals != null ? { backgroundSubagentApprovals } : {}),
       });
     },
     makeGroupChat: ({ name, description, memberAgentIds, humanMemberUserIds, clientNonce }) =>
@@ -649,6 +688,9 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
         harness.interrupt(id);
         asyncTasks.forgetAgent(id);
         store.deleteAgent(id);
+        // Its threads and subagents went with its other sessions.
+        threads.agentDeleted(id);
+        harness.subagents.agentDeleted(id);
       }
       broadcast("agent-deleted", { ids });
       return { transcript: [] };
@@ -695,8 +737,11 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       const attachmentPaths: string[] = args.attachmentPaths ?? [];
       if (args.prompt.trim().length === 0 && attachmentPaths.length === 0) throw new CommandError(400, "Nothing to send.", "message.rejected");
       if (args.prompt.length > 200_000) throw new CommandError(400, "Message too long.", "message.rejected");
-      // A member's room session hears only from its room.
+      // A member's room session hears only from its room, and a subagent only from the call that started it.
       if (args.sessionId?.startsWith("group:")) throw new CommandError(400, "A bot’s group chat session takes its messages from the group chat.", "send/refused");
+      if (args.sessionId != null && subagentOf(args.sessionId) != null) throw new CommandError(400, "A subagent takes no messages: it works on the task it was given and reports back.", "send/refused");
+      // A thread's session only while there's the thread (a finished one opens again).
+      if (args.sessionId?.startsWith("task:")) threadCall(() => threads.prompted(agent.id, args.sessionId!));
       if (agent.isGroup) {
         if (attachmentPaths.length > 0 || args.voiceMemo != null) throw new CommandError(400, "Group chats take text messages only for now.", "send/refused");
         return { accepted: roomCall(() => rooms.post(agent.id, { prompt: args.prompt, clientNonce: args.clientNonce ?? null, replyToId: args.replyToId ?? null, replyQuote: args.replyQuote ?? null })) };
@@ -723,6 +768,9 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     stopAgentRun: ({ id, sessionId }) => ({ hadActiveRun: rooms.isRoom(id) ? rooms.stop(id) : harness.interrupt(id, sessionId ?? MAIN_SESSION) }),
     resetConversation: ({ id, sessionId }) => {
       const agent = requireAgent(id);
+      // Its threads keep their copy of the chat. A thread itself is deleted, not started fresh: its context is the fork.
+      if (sessionId != null && subagentOf(sessionId) != null) throw new CommandError(400, "A subagent’s conversation can’t be started fresh.", "send/refused");
+      if (sessionId?.startsWith("task:")) throw new CommandError(400, "A thread can’t be started fresh. Delete it, or make a new one from the message.", "thread.refused");
       if (agent.isGroup) rooms.startFresh(id);
       else harness.startFresh(id, sessionId ?? MAIN_SESSION);
       return null;
@@ -775,18 +823,33 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       const found: MessageMatch[] = store.rosterAgents().flatMap((agent) => messageMatches(store.entries(agent.id), pattern, max).map((match) => ({ agentId: agent.id, ...match })));
       return found.sort((a, b) => b.timestampMs - a.timestampMs || b.seq - a.seq).slice(0, max);
     },
-    // There are no subagents yet, so a conversation's id is its agent's.
+    // A conversation's id is its agent's for the main one, a subagent's own for the subagent's.
     readOutline: ({ id }) => {
-      requireAgent(id);
-      return conversationOutline(store.entries(id));
+      const { agentId, sessionId } = requireConversation(id);
+      return conversationOutline(store.entries(agentId, sessionId));
     },
     getToolCallDetail: ({ id, entryId }) => {
-      requireAgent(id);
-      const entry = store.entry(id, entryId);
+      const { agentId, sessionId } = requireConversation(id);
+      const entry = store.entry(agentId, entryId, sessionId);
       if (entry?.kind !== "tool-call") throw new CommandError(404, "That tool call isn’t in this conversation any more.");
       return entry.detail ?? null;
     },
+    readSubagents: ({ id }) => {
+      requireAgent(id);
+      return harness.subagents.list(id);
+    },
     readAgentTodos: ({ id, sessionId }) => store.todos(id, sessionId ?? MAIN_SESSION),
+    makeThreadFromMessage: ({ agentId, entryId, sessionId }) => threadCall(() => threads.create(agentId, entryId, sessionId ?? MAIN_SESSION)),
+    readAgentThreads: ({ agentId }) => {
+      requireAgent(agentId);
+      return threads.list(agentId);
+    },
+    finishThread: ({ agentId, taskId }) => threadCall(() => threads.markDone(agentId, taskId)),
+    markThreadRead: ({ agentId, entryId, taskId }) => threadCall(() => threads.markRead(agentId, taskId, entryId)),
+    changeThreadPinned: ({ agentId, isPinned, taskId }) => threadCall(() => threads.setPinned(agentId, taskId, isPinned)),
+    retitleThread: ({ agentId, taskId, name }) => threadCall(() => threads.rename(agentId, taskId, name)),
+    removeThread: ({ agentId, taskId }) => threadCall(() => threads.delete(agentId, taskId)),
+    allAgentThreads: () => threads.listAll(),
     readAsyncTasks: ({ id }) => {
       requireAgent(id);
       return asyncTasks.info(id);
@@ -1122,9 +1185,9 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       }
     },
     getVoiceCapabilities: ({ agentId }) => voiceCapabilities(config?.models ?? null, agentProvider(agentId), agentId != null ? store.getAgent(agentId)?.voiceId : null),
-    speakMessage: async ({ agentId, entryId, part }) => {
+    speakMessage: async ({ agentId, entryId, part, sessionId }) => {
       const agent = requireAgent(agentId);
-      const entry = store.entries(agentId).find((candidate) => candidate.id === entryId);
+      const entry = store.entry(agentId, entryId, sessionId ?? MAIN_SESSION);
       const markdown = entry?.kind === "message" && entry.role === "assistant" ? entry.content : entry?.kind === "send-message" && entry.message.type === "text" ? entry.message.content : null;
       if (markdown == null) throw new CommandError(404, "That reply isn’t in the conversation any more.");
       const parts = speechParts(speakableText(markdown));

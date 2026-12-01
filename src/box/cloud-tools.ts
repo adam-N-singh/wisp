@@ -22,10 +22,13 @@ import type { ToolSpec } from "./models";
 
 /** Background commands on the cloud computer (the box's async tasks, async-tasks.ts). */
 export interface CloudShells {
-  /** `sessionId`: the session the call came from, which hears how the command ended (none: the main one). */
+  /**
+   * `sessionId`: the session the call came from (none: the main one). The session that started a command hears how it
+   * ended; another that waits for it or stops it doesn't take it over, and its owner is still told.
+   */
   startCloud(agentId: string, command: string, cwd: string, sessionId?: string): Promise<BackgroundShellStatus>;
-  awaitCloud(agentId: string, shellId: number, options: { blockUntilMs?: unknown; regex: string | null; signal: AbortSignal }): Promise<AwaitOutcome>;
-  stopCloud(agentId: string, shellId: number, by: "agent" | "user"): Promise<BackgroundShellStatus>;
+  awaitCloud(agentId: string, shellId: number, options: { blockUntilMs?: unknown; regex: string | null; signal: AbortSignal; sessionId?: string }): Promise<AwaitOutcome>;
+  stopCloud(agentId: string, shellId: number, by: "agent" | "user", sessionId?: string): Promise<BackgroundShellStatus>;
 }
 
 export interface CloudToolContext {
@@ -54,6 +57,11 @@ interface CloudTool {
   desktopOnly?: boolean;
   /** Changes the machine (asks first when the user wants approvals for the cloud computer). */
   mutating: boolean;
+  /**
+   * Only reads or waits, as the PC's tools mark theirs (`readOnly`): what an explore subagent may use.
+   * Not the same as `!mutating`: stopping a command or moving the mouse asks no approval but changes things.
+   */
+  readOnly: boolean;
   run(args: Record<string, any>, context: CloudToolContext): Promise<CloudToolResult>;
 }
 
@@ -91,6 +99,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
       ),
     ),
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       const cwd = resolveCloudPath(args.cwd, context.agentId);
       if (args.background === true) {
@@ -108,9 +117,10 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
   await_command: {
     spec: tool("await_command", AWAIT_COMMAND_DESCRIPTION, AWAIT_COMMAND_PARAMETERS),
     mutating: false,
+    readOnly: true,
     async run(args, context) {
       const regex = typeof args.regex === "string" && args.regex.length > 0 ? args.regex : null;
-      const outcome = await requireShells(context).awaitCloud(context.agentId, Number(args.id), { blockUntilMs: args.block_until_ms, regex, signal: context.signal });
+      const outcome = await requireShells(context).awaitCloud(context.agentId, Number(args.id), { blockUntilMs: args.block_until_ms, regex, signal: context.signal, ...(context.sessionId != null ? { sessionId: context.sessionId } : {}) });
       return { output: awaitText(outcome, regex) };
     },
   },
@@ -118,8 +128,9 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
   stop_command: {
     spec: tool("stop_command", STOP_COMMAND_DESCRIPTION, STOP_COMMAND_PARAMETERS),
     mutating: false,
+    readOnly: false,
     async run(args, context) {
-      return { output: stoppedText(await requireShells(context).stopCloud(context.agentId, Number(args.id), "agent")) };
+      return { output: stoppedText(await requireShells(context).stopCloud(context.agentId, Number(args.id), "agent", context.sessionId)) };
     },
   },
 
@@ -137,6 +148,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
       ),
     ),
     mutating: false,
+    readOnly: true,
     async run(args, context) {
       const path = resolveCloudPath(args.path, context.agentId);
       const imageType = IMAGE_TYPES[posix.extname(path).toLowerCase()];
@@ -159,6 +171,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
   list_directory: {
     spec: tool("list_directory", "List a folder's contents on your cloud computer (names, types, sizes). depth 2-3 shows nested folders.", object({ path: { type: "string" }, depth: { type: "integer", description: "1-3, default 1." } })),
     mutating: false,
+    readOnly: true,
     async run(args, context) {
       const root = resolveCloudPath(args.path, context.agentId);
       if (root === cloudWorkspace(context.agentId)) await context.cloud.ensureDir(root);
@@ -190,6 +203,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
       ),
     ),
     mutating: false,
+    readOnly: true,
     async run(args, context) {
       const root = resolveCloudPath(args.path, context.agentId);
       const max = Math.min(Math.max(Number(args.max_results) || 100, 1), 500);
@@ -217,6 +231,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
   write_file: {
     spec: tool("write_file", "Create or overwrite a text file on your cloud computer. Parent folders are created. Prefer edit_file for small changes to existing files.", object({ path: { type: "string" }, content: { type: "string" } }, ["path", "content"])),
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       const path = resolveCloudPath(args.path, context.agentId);
       const existed = await context.cloud.exists(path);
@@ -233,6 +248,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
       object({ path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" }, replace_all: { type: "boolean" } }, ["path", "old_string", "new_string"]),
     ),
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       const path = resolveCloudPath(args.path, context.agentId);
       const original = await context.cloud.readText(path);
@@ -251,6 +267,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     spec: tool("take_screenshot", "Capture your cloud computer's screen (1280x800) so you can see it. Coordinates in the image are the ones the mouse tools use.", object({})),
     desktopOnly: true,
     mutating: false,
+    readOnly: true,
     async run(_args, context) {
       const png = await context.cloud.screenshot();
       return { output: "Screenshot of the cloud computer (1280x800).", image: { mime: "image/png", base64: Buffer.from(png).toString("base64") } };
@@ -265,6 +282,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     ),
     desktopOnly: true,
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       const x = Math.round(Number(args.x));
       const y = Math.round(Number(args.y));
@@ -277,6 +295,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     spec: tool("computer_type", "Type text at the cursor on your cloud computer.", object({ text: { type: "string" } }, ["text"])),
     desktopOnly: true,
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       const text = String(args.text ?? "");
       await context.cloud.act((desktop) => desktop.write(text));
@@ -292,6 +311,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     ),
     desktopOnly: true,
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       const keys: string | string[] = Array.isArray(args.keys) ? args.keys.map(String) : String(args.keys ?? "").includes("+") ? String(args.keys).split("+") : String(args.keys ?? "");
       await context.cloud.act((desktop) => desktop.press(keys));
@@ -303,6 +323,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     spec: tool("computer_scroll", "Scroll on your cloud computer's screen.", object({ direction: { type: "string", enum: ["up", "down"] }, amount: { type: "integer", description: "Wheel clicks, default 3." } }, ["direction"])),
     desktopOnly: true,
     mutating: false,
+    readOnly: false,
     async run(args, context) {
       const amount = Math.min(Math.max(Number(args.amount) || 3, 1), 30);
       await context.cloud.act((desktop) => desktop.scroll(args.direction === "up" ? "up" : "down", amount));
@@ -314,6 +335,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     spec: tool("computer_move", "Move the mouse on your cloud computer to (x, y), e.g. to hover.", object({ x: { type: "integer" }, y: { type: "integer" } }, ["x", "y"])),
     desktopOnly: true,
     mutating: false,
+    readOnly: false,
     async run(args, context) {
       await context.cloud.act((desktop) => desktop.moveMouse(Math.round(Number(args.x)), Math.round(Number(args.y))));
       return { output: `Moved the mouse to (${args.x}, ${args.y}).` };
@@ -324,6 +346,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     spec: tool("computer_drag", "Drag with the left mouse button on your cloud computer.", object({ from_x: { type: "integer" }, from_y: { type: "integer" }, to_x: { type: "integer" }, to_y: { type: "integer" } }, ["from_x", "from_y", "to_x", "to_y"])),
     desktopOnly: true,
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       await context.cloud.act((desktop) => desktop.drag([Number(args.from_x), Number(args.from_y)], [Number(args.to_x), Number(args.to_y)]));
       return { output: `Dragged from (${args.from_x}, ${args.from_y}) to (${args.to_x}, ${args.to_y}).` };
@@ -334,6 +357,7 @@ export const CLOUD_TOOLS: Record<string, CloudTool> = {
     spec: tool("open_url", "Open a web page or file in your cloud computer's default application (a browser for links).", object({ url: { type: "string" } }, ["url"])),
     desktopOnly: true,
     mutating: true,
+    readOnly: false,
     async run(args, context) {
       const target = String(args.url ?? "");
       await context.cloud.act((desktop) => desktop.open(target));

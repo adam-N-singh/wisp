@@ -6,10 +6,13 @@
 //
 // Below, an Ended section lists the agent's tasks that ended lately, newest first, with
 // how each ended, how long it ran, its last output and its log while the PC still keeps it.
+//
+// A background subagent is a task too: its "output" is what it did and said so far, Stop stops
+// it, and its conversation opens in the full conversation panel, on its own tab.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AgentSummary, AsyncTaskInfo, AsyncTaskOutput, EndedAsyncTask } from "../../shared/model";
 import { gateway, main } from "../bridge";
-import { closeDialog } from "../store/app";
+import { closeDialog, openOutline } from "../store/app";
 import { asyncTasks, endedAsyncTasks, loadAsyncTasks, stopAllAsyncTasks, stopAsyncTask, watchEndedAsyncTasks } from "../store/async-tasks";
 import { allAgents, roster } from "../store/roster";
 import { useStore } from "../store/store";
@@ -133,7 +136,7 @@ function Panel({ agent }: { agent: AgentSummary }) {
             </div>
             <ul className="async-tasks__list">
               {ended.map((task) => (
-                <EndedRow key={task.id} task={task} />
+                <EndedRow key={task.id} agentId={agent.id} task={task} />
               ))}
             </ul>
           </section>
@@ -211,6 +214,7 @@ function TaskRow({ agentId, task, now }: { agentId: string; task: AsyncTaskInfo;
             Open log
           </button>
         ) : null}
+        {task.subagentId != null ? <ConversationButton agentId={agentId} subagentId={task.subagentId} /> : null}
         <button type="button" className="button button--small" disabled={stopping} aria-label={`Stop ${name}`} onClick={() => void stop()}>
           <Icon name="stop" size={12} /> {stopping ? "Stopping…" : "Stop"}
         </button>
@@ -234,23 +238,33 @@ function TaskRow({ agentId, task, now }: { agentId: string; task: AsyncTaskInfo;
   );
 }
 
+/** Opens a subagent's conversation on its tab of the full conversation panel. */
+function ConversationButton({ agentId, subagentId }: { agentId: string; subagentId: string }) {
+  return (
+    <button type="button" className="button button--ghost button--small" onClick={() => openOutline(agentId, subagentId)}>
+      Conversation
+    </button>
+  );
+}
+
 const ENDED_ICON: Record<EndedAsyncTask["status"], IconName> = { succeeded: "check", failed: "xCircle", stopped: "stop", lost: "alert" };
 
 /** How it ended, in a few words. */
 function endedText(task: EndedAsyncTask): string {
+  const subagent = task.kind === "subagent";
   switch (task.status) {
     case "succeeded":
-      return "Finished · exit code 0";
+      return subagent ? "Finished" : "Finished · exit code 0";
     case "failed":
-      return `Failed · exit code ${task.exitCode ?? "unknown"}`;
+      return subagent ? "Failed" : `Failed · exit code ${task.exitCode ?? "unknown"}`;
     case "stopped":
       return task.stoppedBy === "user" ? "Stopped by you" : task.stoppedBy === "agent" ? "Stopped by the agent" : "Stopped";
     case "lost":
-      return "Lost";
+      return subagent ? "Aborted" : "Lost";
   }
 }
 
-function EndedRow({ task }: { task: EndedAsyncTask }) {
+function EndedRow({ agentId, task }: { agentId: string; task: EndedAsyncTask }) {
   const [open, setOpen] = useState(false);
   const [logError, setLogError] = useState<string | null>(null);
   const name = taskName(task);
@@ -266,30 +280,31 @@ function EndedRow({ task }: { task: EndedAsyncTask }) {
             {task.label}
           </code>
           <span className="async-task__meta">
-            <span className="async-task__outcome">{outcome}</span> · ran {elapsed(task.endedAtMs - task.startedAtMs)} · {task.computerLabel} ·{" "}
+            <span className="async-task__outcome">{outcome}</span> · ran {elapsed(task.endedAtMs - task.startedAtMs)} · {task.computerLabel ?? name} ·{" "}
             <time dateTime={new Date(task.endedAtMs).toISOString()}>{timestampLabel(task.endedAtMs)}</time>
           </span>
         </div>
         {task.tail != null ? (
           <button type="button" className="button button--ghost button--small" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-            Last output
+            {task.kind === "subagent" ? "Last reply" : "Last output"}
           </button>
         ) : null}
-        {task.logExists ? (
+        {task.logExists && task.outputPath != null ? (
           <button
             type="button"
             className="button button--ghost button--small"
             title={task.outputPath}
             onClick={() => {
               setLogError(null);
-              void main.openWithDefaultApp({ path: task.outputPath }).catch((cause: unknown) => setLogError(`The log couldn’t be opened: ${errorText(cause)}`));
+              void main.openWithDefaultApp({ path: task.outputPath! }).catch((cause: unknown) => setLogError(`The log couldn’t be opened: ${errorText(cause)}`));
             }}
           >
             Open log
           </button>
         ) : null}
+        {task.subagentId != null ? <ConversationButton agentId={agentId} subagentId={task.subagentId} /> : null}
       </div>
-      {task.status === "lost" && task.detail != null ? <p className="async-task__detail">{task.detail}</p> : null}
+      {(task.status === "lost" || (task.kind === "subagent" && task.status === "failed")) && task.detail != null ? <p className="async-task__detail">{task.detail}</p> : null}
       {logError != null ? <p className="async-task__error">{logError}</p> : null}
       {open && task.tail != null ? (
         <pre className="async-task__output" aria-label={`Last output of ${name}`}>

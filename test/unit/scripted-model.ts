@@ -25,6 +25,8 @@ export interface ScriptedReply {
   hang?: boolean;
   /** Answers with this HTTP status and message instead. */
   error?: { status: number; message: string };
+  /** The tokens the reply reports it used, in a usage chunk at its end. */
+  usage?: { input: number; output: number };
 }
 
 export interface ScriptedModel {
@@ -70,6 +72,7 @@ export async function startScriptedModel(script: (request: ScriptedRequest) => S
         if (reply.text != null && reply.text.length > 0) chunks.push({ choices: [{ delta: { content: reply.text } }] });
         (reply.toolCalls ?? []).forEach((call, index) => chunks.push({ choices: [{ delta: { tool_calls: [{ index, id: call.id, function: { name: call.name, arguments: JSON.stringify(call.args) } }] } }] }));
         chunks.push({ choices: [{ delta: {}, finish_reason: (reply.toolCalls ?? []).length > 0 ? "tool_calls" : "stop" }] });
+        if (reply.usage != null) chunks.push({ choices: [], usage: { prompt_tokens: reply.usage.input, completion_tokens: reply.usage.output } });
         // All at once, so the harness's streaming throttle never splits a reply differently between runs.
         response.writeHead(200, { "content-type": "text/event-stream" });
         response.end(`${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`);

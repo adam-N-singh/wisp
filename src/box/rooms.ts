@@ -66,6 +66,8 @@ export interface RoomsDeps {
   log(line: string): void;
   /** How long a member's turn may take, waiting for the user aside. */
   deadlineMs?: number;
+  /** A member's room session was deleted with its room: the background commands it started stop and tell no one (async-tasks.ts). */
+  sessionDeleted?(agentId: string, sessionId: string): void;
 }
 
 interface Turn {
@@ -199,10 +201,16 @@ export class Rooms {
     }
   }
 
-  /** Before a room is deleted: its round stops and every member's room session goes. Its members stay. */
+  /**
+   * Before a room is deleted: its round stops and every member's room session goes, with the
+   * background commands it started, so a member's own chat never hears of them. Its members stay.
+   */
   deleteRoom(roomId: string): void {
     this.halt(roomId);
-    this.forgetSessions(roomId, (agentId, sessionId) => this.harness.deleteSession(agentId, sessionId));
+    this.forgetSessions(roomId, (agentId, sessionId) => {
+      this.harness.deleteSession(agentId, sessionId);
+      this.deps.sessionDeleted?.(agentId, sessionId);
+    });
   }
 
   /** Clears the room's conversation and each member's room session. */
@@ -576,10 +584,12 @@ export class Rooms {
     if (room == null || !room.isGroup || member == null) return;
     const key = `${roomId}\u0000${agentId}\u0000${entry.id}`;
     const known = this.copies.get(key);
+    // The card is answered where it was made: the member's session, or the subagent's whose card the member's session copied.
+    const origin = entry.forwarded ?? { agentId, sessionId, entryId: entry.id };
     // A page's card changes long after the turn (and after a restart, which forgets the copies' ids).
     const copy =
       (known != null ? this.store.entry(roomId, known) : undefined) ??
-      this.store.entries(roomId).findLast((candidate) => candidate.kind === "send-message" && candidate.forwarded?.agentId === agentId && candidate.forwarded.sessionId === sessionId && candidate.forwarded.entryId === entry.id);
+      this.store.entries(roomId).findLast((candidate) => candidate.kind === "send-message" && candidate.forwarded?.agentId === origin.agentId && candidate.forwarded.sessionId === origin.sessionId && candidate.forwarded.entryId === origin.entryId);
     const body = {
       kind: "send-message" as const,
       message: entry.message,
@@ -587,7 +597,7 @@ export class Rooms {
       ...(entry.respondedValue != null ? { respondedValue: entry.respondedValue } : {}),
       ...(entry.widgetDismissed != null ? { widgetDismissed: entry.widgetDismissed } : {}),
       fromAgent: { id: member.id, name: member.name, kind: "agent" as const },
-      forwarded: { agentId, sessionId, entryId: entry.id },
+      forwarded: origin,
     };
     if (copy?.kind === "send-message") {
       this.copies.set(key, copy.id);

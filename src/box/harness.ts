@@ -44,11 +44,17 @@
 // picked up, and a run starts for it unless the task was stopped.
 //
 // Runs, waiters and live state are kept per session: an agent's main conversation (session "")
-// and its others (`group:<roomId>`, later `task:<id>`) run side by side, sharing the agent's
+// and its others (`group:<roomId>`, `task:<id>`) run side by side, sharing the agent's
 // memory, skills, apps, workspace and computer. The main session's live state and previews are
 // on the agent's row as before; another session's live state is its own, and the row only says
 // which sessions run or wait (`runningSessionIds`, `awaitingSessionIds`). With no other session,
 // the main one behaves byte for byte as it did before sessions (test/unit/sessions.test.ts).
+//
+// Subagents (subagents.ts) are sessions too, `task:<subagentId>:<parent>`, run by the `task` tool:
+// the harness runs a child as any session, with fewer tools (none that ask the user, change memory
+// or automations, write documents or start subagents; an explore child only read-only ones), at
+// most 25 steps and a token budget, and fails what needs approval in a background child the
+// agent doesn't let ask. Their hooks are Subagents', not the host's.
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -73,6 +79,7 @@ import {
   type SendMessageEntry,
   type Skill,
   skillCommand,
+  subagentOf,
   type ToolCallEntry,
   type TranscriptEntry,
   type UserAttachmentEntry,
@@ -84,7 +91,7 @@ import { mimeFor } from "../shared/mime";
 import { type DocumentEditRight, MAX_PAGE_SOURCE, type PageAuthor, type PageChangedEvent, pageEditsNote, pageId } from "../shared/pages";
 import type { AsyncTasks } from "./async-tasks";
 import { BOX_TOOLS } from "./box-tools";
-import type { ClaudeCodeEngine, EngineHost } from "./claude-code";
+import type { ClaudeCodeEngine, EngineHost, SubagentWriter } from "./claude-code";
 import { type CloudComputer, type CloudConfig, cloudWorkspace } from "./cloud-computer";
 import { CLOUD_TOOLS, cloudToolSpecs } from "./cloud-tools";
 import { type ConvItem, type ImagePart, mergeSources, ModelError, type ResolveDeps, type ResolvedModel, resolveModel, streamModel, type ToolCall, type ToolResultItem, type ToolSpec, type UserPart } from "./models";
@@ -94,7 +101,8 @@ import { clipQuote, MessageActionError, quoteOf, replyContext, replyRoleOf } fro
 import { OutlineTracker } from "./outline";
 import { libraryPage, pageCard, pageEditsSince } from "./pages";
 import { invokedSkillText, MAX_SKILL_BODY, skillForPrompt } from "./skills";
-import type { BoxStore, PageRecord } from "./store";
+import type { BoxStore, HeldSeqs, PageRecord } from "./store";
+import { type SubagentLimits, Subagents } from "./subagents";
 
 const MAX_STEPS = 40;
 const STREAM_EMIT_MS = 50;
@@ -112,6 +120,23 @@ const CLAUDE_CONTEXT_LIMIT = 30_000;
 /** App tools Claude Code gets through the bridge (it has its own shell, files, web and todos). */
 const BRIDGED_LOCAL_TOOLS = new Set<string>(["take_screenshot", "read_clipboard", "write_clipboard", "open_url", "list_processes", ...BROWSER_TOOL_NAMES]);
 const BRIDGED_BOX_TOOLS = new Set(["ask_user", "schedule_automation", "list_automations", "delete_automation", "load_skill", "save_memory", "update_memory", "forget_memory", "show_visualization", "create_document", "read_document", "edit_document", "write_canvas", "read_canvas"]);
+/** The box tools a subagent doesn't get, and why, as it's told when it calls one anyway. */
+const CHILD_REFUSED: Record<string, string> = {
+  ask_user: "A subagent can't ask the user anything: say what you'd need to know in your final reply.",
+  save_memory: "A subagent can't change the agent's memory.",
+  update_memory: "A subagent can't change the agent's memory.",
+  forget_memory: "A subagent can't change the agent's memory.",
+  schedule_automation: "A subagent can't create or change automations.",
+  delete_automation: "A subagent can't create or change automations.",
+  show_visualization: "A subagent has no chat to show a visualization in: describe it in your final reply.",
+  create_document: "A subagent can't write documents: put what it would hold in your final reply.",
+  edit_document: "A subagent can't write documents: put what it would hold in your final reply.",
+  write_canvas: "A subagent can't write canvases.",
+  task: "A subagent can't start subagents of its own.",
+  browser_wait_for_user: "A subagent can't hand the user the browser: say what they'd need to do in your final reply.",
+};
+/** Box tools that change nothing, all an explore subagent gets of them. */
+const READ_ONLY_BOX_TOOLS = new Set(["read_document", "read_canvas", "web_fetch", "list_automations", "load_skill"]);
 
 export type NewEntry<T> = Omit<T, "id" | "seq" | "turn" | "step" | "timestampMs">;
 type Resolution = "allow-once" | "always" | "deny" | "never";
@@ -148,6 +173,8 @@ export interface HarnessDeps {
   asyncTasks?: AsyncTasks;
   /** What sessions other than the main one add and are told (a group chat's, rooms.ts). */
   sessions?: SessionHooks;
+  /** Subagents' limits, when not the usual ones (tests). */
+  subagentLimits?: Partial<SubagentLimits>;
   emit(channel: string, payload: unknown): void;
   log(line: string): void;
 }
@@ -178,6 +205,10 @@ export interface SessionHooks {
    * hooks see to it (a group chat gives its member a turn), false for the harness to run it.
    */
   wake?(agentId: string, sessionId: string): boolean;
+  /** A run in the session ended, however it ended (a task thread tells the agent's chat what it said once it's finished). */
+  settled?(agentId: string, sessionId: string): void;
+  /** The subagents the session started changed (a task thread lists them). */
+  subagents?(agentId: string, sessionId: string): void;
 }
 
 /**
@@ -208,6 +239,8 @@ export interface TurnOutcome {
   texts: string[];
   /** Why it failed, for "error". */
   error?: string;
+  /** A subagent's run stopped at its limit of steps or tokens. */
+  limit?: "steps" | "tokens";
 }
 
 interface Run {
@@ -224,6 +257,8 @@ interface Run {
   pagesWritten: Set<string>;
   /** The first turn it ran; runTurn reads what it wrote from there. */
   firstTurn: number;
+  /** Tokens its model steps used (input and output), by the adapters' usage events: a subagent's budget. */
+  tokens: number;
   /** Told how the run ended. */
   settled: Array<(outcome: TurnOutcome) => void>;
   /** A prompt that came in after the run was stopped: a run of its own answers it once this one has wound down. */
@@ -231,6 +266,16 @@ interface Run {
 }
 
 type Waiter = { c: Conversation; entryId: string; kind: "permission" | "widget"; resolve: (value: string) => void; reject: (error: Error) => void };
+
+/**
+ * The places in its session's order a model step holds from when its request goes out. Its entries
+ * (the reply with its replay, notices, tool calls) take them in turn, however late its output comes,
+ * so a prompt or hidden message that arrives meanwhile sorts after the whole step and the next request
+ * ends on it. A step that writes more than this (never seen) writes the rest as they come.
+ */
+const STEP_SEQS = 1_000;
+
+type StepOutcome = { text: string; calls: Array<{ call: ToolCall; entry: ToolCallEntry }>; failed: string | null; retry?: boolean };
 
 class Interrupted extends Error {
   constructor() {
@@ -263,9 +308,39 @@ export class Harness {
   private sessionLive = new Map<string, LiveFields & { c: Conversation }>();
   /** Sessions deleted while their run winds down, by conversation key: it writes nothing more. */
   private gone = new Set<string>();
+  /** The agents' subagents, which run in sessions of their own here. */
+  readonly subagents: Subagents;
+  private closing = false;
+  /** What a session's own card or question waits for the user for, by conversation key (see waitingFor). */
+  private ownAwaiting = new Map<string, NonNullable<AgentSummary["awaitingUserResponse"]>>();
 
   constructor(private readonly deps: HarnessDeps) {
     this.recoverInterruptedEntries();
+    this.subagents = new Subagents({
+      store: deps.store,
+      harness: this,
+      emit: deps.emit,
+      log: deps.log,
+      ...(deps.asyncTasks != null ? { asyncTasks: deps.asyncTasks } : {}),
+      parentHooks: () => deps.sessions,
+      post: (agentId, sessionId, body, at) => {
+        const c = conversation(agentId, sessionId);
+        const entry = this.create<SendMessageEntry>(c, at?.turn ?? deps.store.nextTurn(agentId, sessionId), at?.step ?? 0, body);
+        this.commit(c, entry);
+        return entry;
+      },
+      awaitingChanged: (agentId, sessionId) => {
+        const c = conversation(agentId, sessionId);
+        this.patch(c, { awaitingUserResponse: this.ownAwaiting.get(c.key) ?? this.subagents.awaitingFor(agentId, sessionId) });
+      },
+      activity: (agentId, sessionId, payload) => this.activity(conversation(agentId, sessionId), payload),
+      ...(deps.subagentLimits != null ? { limits: deps.subagentLimits } : {}),
+    });
+  }
+
+  /** What a session other than the main one adds and is told: a subagent's are Subagents', the rest the host's. */
+  private hooks(sessionId: string): SessionHooks | undefined {
+    return subagentOf(sessionId) != null ? this.subagents.hooks : this.deps.sessions;
   }
 
   /** Whether the session runs a turn; without one, whether any of the agent's sessions does. */
@@ -274,17 +349,22 @@ export class Harness {
     return [...this.runs.values()].some((run) => run.c.agentId === agentId);
   }
 
-  /** The session waits for the user's approval or answer. */
+  /**
+   * The session's run waits for the user's approval or answer: its own, or a foreground subagent's it
+   * waits on (whose card is in the session's chat). A group chat member's deadline pauses meanwhile.
+   */
   isAwaiting(agentId: string, sessionId: string = MAIN_SESSION): boolean {
     const c = conversation(agentId, sessionId);
-    return [...this.waiters.values()].some((waiter) => waiter.c.key === c.key);
+    // A background subagent's card isn't what the session's run is held up by.
+    return [...this.waiters.values()].some((waiter) => waiter.c.key === c.key) || this.subagents.awaitingFor(agentId, sessionId, { foregroundOnly: true }) != null;
   }
 
   // ---- public operations ----------------------------------------------------------
 
   /**
    * Returns false when the nonce was already accepted (duplicate send). A prompt that starts with
-   * "/<command>" runs that skill unless `skill` names one. A reply keeps its quote (or, without one,
+   * "/<command>" runs that skill unless `skill` names one, or is null: a prompt that isn't the user's
+   * (a subagent's task) never runs a skill. A reply keeps its quote (or, without one,
    * the start of the message it names) and who wrote that message, while the box still has it.
    * `settled` is told how the run that answers it ends, even one that ends before this returns.
    */
@@ -296,7 +376,7 @@ export class Harness {
       attachmentNames: string[];
       clientNonce: string | null;
       source: MessageEntry["source"];
-      skill?: InvokedSkill;
+      skill?: InvokedSkill | null;
       /** The one attachment is a recording sent as a voice memo, and the prompt is its transcript. */
       voiceMemo?: Pick<VoiceMemo, "durationMs" | "provider" | "words">;
       replyToId?: string | null;
@@ -316,7 +396,7 @@ export class Harness {
     const nonce = input.clientNonce;
     if (nonce != null && store.entries(agentId, c.sessionId).some((entry) => entry.kind === "message" && entry.role === "user" && entry.clientNonce === nonce)) return false;
 
-    const skill = input.voiceMemo != null ? null : (input.skill ?? skillForPrompt(input.prompt, store.listSkills(agentId)));
+    const skill = input.voiceMemo != null ? null : input.skill !== undefined ? input.skill : skillForPrompt(input.prompt, store.listSkills(agentId));
     const recording = input.voiceMemo != null ? input.attachmentPaths[0] : undefined;
     const replied = input.replyToId != null ? store.entry(agentId, input.replyToId, c.sessionId) : undefined;
     const quote = clipQuote(input.replyQuote != null && input.replyQuote.trim().length > 0 ? input.replyQuote : replied != null ? quoteOf(replied) : "");
@@ -440,6 +520,8 @@ export class Harness {
   notifyQuietly(agentId: string, text: string, wake: boolean, sessionId: string = MAIN_SESSION): void {
     const row = this.deps.store.getAgent(agentId);
     if (row == null || row.isGroup) return;
+    // A subagent hears only while it runs: once it has ended (or is gone), its parent has its report, and the note goes nowhere.
+    if (!this.subagents.takesNotes(agentId, sessionId)) return;
     const target = sessionId !== MAIN_SESSION && this.deps.store.sessionIds(agentId).includes(sessionId) ? sessionId : MAIN_SESSION;
     const c = conversation(agentId, target);
     const turn = this.deps.store.nextTurn(agentId, target);
@@ -450,9 +532,10 @@ export class Harness {
       run.pendingInput = true;
       run.turn = turn;
     } else if (run != null) {
-      if (wake) run.next ??= { turn, clientNonce: message.id, settled: [] };
+      // A subagent stopping isn't run again for it.
+      if (wake && subagentOf(target) == null) run.next ??= { turn, clientNonce: message.id, settled: [] };
     } else if (wake) {
-      if (target !== MAIN_SESSION && this.deps.sessions?.wake?.(agentId, target) === true) return;
+      if (target !== MAIN_SESSION && this.hooks(target)?.wake?.(agentId, target) === true) return;
       void this.run(c, turn, message.id);
     }
   }
@@ -571,6 +654,9 @@ export class Harness {
   startFresh(agentId: string, sessionId: string = MAIN_SESSION): void {
     const c = conversation(agentId, sessionId);
     this.interrupt(agentId, c.sessionId);
+    // The subagents it started go with the conversation.
+    this.subagents.parentGone(agentId, c.sessionId);
+    this.ownAwaiting.delete(c.key);
     const ordered = this.deps.store.clearTranscript(agentId, c.sessionId);
     this.deps.store.setTodos(agentId, [], c.sessionId);
     this.deps.emit("transcript", { type: "cleared", agentId, ordered });
@@ -598,12 +684,14 @@ export class Harness {
     this.commit(conversation(agentId, sessionId), entry, "updated");
   }
 
-  /** Deletes one of the agent's other sessions, after stopping its run. */
+  /** Deletes one of the agent's other sessions, after stopping its run; the subagents it started go with it. */
   deleteSession(agentId: string, sessionId: string): void {
     if (sessionId === MAIN_SESSION) throw new Error("The main session can only be started fresh.");
     const c = conversation(agentId, sessionId);
     this.gone.add(c.key);
     this.interrupt(agentId, sessionId);
+    this.subagents.parentGone(agentId, sessionId);
+    this.ownAwaiting.delete(c.key);
     this.deps.store.deleteSession(agentId, sessionId);
     this.deps.emit("transcript", { type: "cleared", agentId, ordered: this.deps.store.ordered(agentId, sessionId) });
     if (this.sessionLive.delete(c.key)) this.patch(c, {});
@@ -620,8 +708,15 @@ export class Harness {
   }
 
   shutdown(): void {
+    // Runs stop with the box: a subagent's isn't over, and the next start says how it ended (subagents.ts).
+    this.closing = true;
     for (const run of [...this.runs.values()]) this.interrupt(run.c.agentId, run.c.sessionId);
     this.flushThrottled();
+  }
+
+  /** The box is shutting down. */
+  get isClosing(): boolean {
+    return this.closing;
   }
 
   // ---- the run loop ------------------------------------------------------------------
@@ -631,16 +726,25 @@ export class Harness {
     this.gone.delete(session.key);
     // What the run writes belongs to the conversation as it is now: not to one started fresh under it.
     const c: Conversation = { ...session, epoch: this.deps.store.ordered(agentId, session.sessionId).epoch };
-    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce, pendingInput: false, memories: [], memoryTurn: 0, pagesWritten: new Set(), firstTurn: turn, settled };
+    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce, pendingInput: false, memories: [], memoryTurn: 0, pagesWritten: new Set(), firstTurn: turn, settled, tokens: 0 };
     this.runs.set(c.key, run);
     this.patch(c, { isRunning: true, currentActivity: { kind: "thinking" } });
     let finalText = "";
     let failed: string | null = null;
     let failure: string | undefined;
+    // A subagent's steps and tokens are capped.
+    const limits = c.sessionId !== MAIN_SESSION ? this.subagents.limitsFor(agentId, c.sessionId) : null;
+    const maxSteps = limits?.steps ?? MAX_STEPS;
+    let limit: TurnOutcome["limit"];
     try {
       let steps = 0;
-      for (; steps < MAX_STEPS; steps++) {
+      for (; steps < maxSteps; steps++) {
         if (run.abort.signal.aborted) break;
+        if (limits != null && run.tokens >= limits.tokens) {
+          limit = "tokens";
+          this.notice(c, run.turn, "info", `Stopped after ${run.tokens.toLocaleString("en-US")} tokens, a subagent's limit.`);
+          break;
+        }
         run.pendingInput = false;
         if (run.memoryTurn !== run.turn) {
           run.memories = this.deps.store.listMemories(agentId);
@@ -651,6 +755,13 @@ export class Harness {
           failed = "model-not-configured";
           failure = resolution.reason;
           this.notice(c, run.turn, "error", resolution.reason);
+          break;
+        }
+        // Claude Code runs a session with its own tools: none of a subagent's limits would hold.
+        if (resolution.model.kind === "claude-code" && limits != null) {
+          failed = "subagent-claude-code";
+          failure = "A subagent runs on one of the app's own models, not Claude Code (which has subagents of its own).";
+          this.notice(c, run.turn, "error", failure);
           break;
         }
         if (resolution.model.kind === "claude-code") {
@@ -679,7 +790,10 @@ export class Harness {
           await this.executeTool(c, run, call, entry);
         }
       }
-      if (steps >= MAX_STEPS) this.notice(c, run.turn, "info", `Stopped after ${MAX_STEPS} steps. Send a message to continue.`);
+      if (steps >= maxSteps && limits != null) {
+        limit = "steps";
+        this.notice(c, run.turn, "info", `Stopped after ${maxSteps} steps, a subagent's limit.`);
+      } else if (steps >= MAX_STEPS) this.notice(c, run.turn, "info", `Stopped after ${MAX_STEPS} steps. Send a message to continue.`);
     } catch (error) {
       if (!run.abort.signal.aborted && !(error instanceof Interrupted)) {
         failed = error instanceof ModelError ? `model-http-${error.status}` : "run-failed";
@@ -703,7 +817,8 @@ export class Harness {
           isRunning: false,
           isComposingMessage: false,
           currentActivity: undefined,
-          awaitingUserResponse: null,
+          // A subagent it started may still wait for the user (one in the background).
+          ...this.waitingFor(c, null),
           lastActivityAt: Date.now(),
           lastTurnSettlement: { clientNonce: run.clientNonce, outcome: aborted ? "cancelled" : failed != null ? "error" : "success", settledAtMs: Date.now(), ...(failed != null ? { errorCode: failed } : {}) },
           ...(aborted ? {} : { hasUnread: true, unreadCount: (row.unreadCount ?? 0) + 1 }),
@@ -712,6 +827,7 @@ export class Harness {
         if (!aborted) this.activity(c, { agentId, name: row.name, kind: failed != null ? "error" : "finished", preview: preview(finalText || (failed != null ? "The run failed." : "Done.")) });
       }
       this.sessionLive.delete(c.key);
+      if (c.sessionId !== MAIN_SESSION && this.current(c)) this.hooks(c.sessionId)?.settled?.(agentId, c.sessionId);
       if (run.settled.length > 0) {
         // A run whose conversation was started fresh under it said nothing that's still there.
         const texts = !this.current(c)
@@ -720,7 +836,7 @@ export class Harness {
               .entries(agentId, c.sessionId)
               .filter((entry): entry is MessageEntry => entry.kind === "message" && entry.role === "assistant" && entry.turn >= run.firstTurn && entry.content.trim().length > 0)
               .map((entry) => entry.content);
-        const outcome: TurnOutcome = { outcome: aborted ? "cancelled" : failed != null ? "error" : "success", texts, ...(failed != null ? { error: failure ?? failed } : {}) };
+        const outcome: TurnOutcome = { outcome: aborted ? "cancelled" : failed != null ? "error" : "success", texts, ...(failed != null ? { error: failure ?? failed } : {}), ...(limit != null ? { limit } : {}) };
         for (const settle of run.settled) settle(outcome);
       }
       // A prompt sent after it was stopped gets a run of its own.
@@ -737,13 +853,21 @@ export class Harness {
     return resolveModel(config, ref, this.deps.resolveDeps);
   }
 
-  private async modelStep(
-    c: Conversation,
-    run: Run,
-    turn: number,
-    step: number,
-    model: ResolvedModel,
-  ): Promise<{ text: string; calls: Array<{ call: ToolCall; entry: ToolCallEntry }>; failed: string | null; retry?: boolean }> {
+  private modelStep(c: Conversation, run: Run, turn: number, step: number, model: ResolvedModel): Promise<StepOutcome> {
+    return this.holding(c, STEP_SEQS, (held) => this.streamStep(c, run, turn, step, model, held));
+  }
+
+  /** Runs `work` holding the next `count` places in the conversation's order for the entries it writes. */
+  private async holding<T>(c: Conversation, count: number, work: (held: HeldSeqs | null) => Promise<T>): Promise<T> {
+    const held = this.current(c) ? this.deps.store.holdSeqs(c.agentId, count, c.sessionId) : null;
+    try {
+      return await work(held);
+    } finally {
+      if (held != null) this.deps.store.releaseSeqs(c.agentId, held, c.sessionId);
+    }
+  }
+
+  private async streamStep(c: Conversation, run: Run, turn: number, step: number, model: ResolvedModel, held: HeldSeqs | null): Promise<StepOutcome> {
     const row = this.requireAgent(c.agentId);
     const items = this.buildConversation(c.agentId, c.sessionId);
     let reply: MessageEntry | null = null;
@@ -753,10 +877,10 @@ export class Harness {
     const toolCalls: ToolCall[] = [];
     let finish: { reason: string; detail?: string } = { reason: "stop" };
     const ensureReply = () =>
-      (reply ??= this.create<MessageEntry>(c, turn, step, { kind: "message", role: "assistant", content: "", isStreaming: true, modelRef: formatModelRef(model.ref) }));
+      (reply ??= this.create<MessageEntry>(c, turn, step, { kind: "message", role: "assistant", content: "", isStreaming: true, modelRef: formatModelRef(model.ref) }, held));
 
     try {
-      for await (const event of streamModel(model, { system: this.systemPrompt(row, run.memories, c.sessionId), items, tools: this.toolSpecs(row), signal: run.abort.signal })) {
+      for await (const event of streamModel(model, { system: this.systemPrompt(row, run.memories, c.sessionId), items, tools: this.toolSpecs(row, c.sessionId), signal: run.abort.signal })) {
         if (event.type === "reasoning") {
           const entry = ensureReply();
           if (reasoningStarted === 0) reasoningStarted = Date.now();
@@ -780,11 +904,13 @@ export class Harness {
           entry.sources = mergeSources(entry.sources, event.sources);
           this.stream(c, entry);
         } else if (event.type === "notice") {
-          this.notice(c, turn, "info", event.text);
+          this.notice(c, turn, "info", event.text, held);
         } else if (event.type === "tool-call") {
           toolCalls.push(event.call);
         } else if (event.type === "replay") {
           ensureReply().replay = event.state;
+        } else if (event.type === "usage") {
+          run.tokens += event.inputTokens + event.outputTokens;
         } else if (event.type === "done") {
           finish = { reason: event.finishReason, detail: event.detail };
         }
@@ -804,20 +930,20 @@ export class Harness {
     }
     const text = (reply as MessageEntry | null)?.content ?? "";
     if (finish.reason === "refusal") {
-      this.notice(c, turn, "error", `The model declined this request${finish.detail ? ` (${finish.detail})` : ""}. Try rephrasing it, or pick another model for this agent.`);
+      this.notice(c, turn, "error", `The model declined this request${finish.detail ? ` (${finish.detail})` : ""}. Try rephrasing it, or pick another model for this agent.`, held);
       return { text, calls: [], failed: "model-refusal" };
     }
     // The provider paused its own search loop part-way through the turn; the next step sends it back to continue.
     if (finish.reason === "pause_turn" && toolCalls.length === 0) return { text, calls: [], failed: null, retry: true };
 
     // Record every call before running any, so each one has a result even if the run stops part-way.
-    const calls = toolCalls.map((call) => ({ call, entry: this.recordToolCall(c, turn, step, call) }));
+    const calls = toolCalls.map((call) => ({ call, entry: this.recordToolCall(c, turn, step, call, undefined, held) }));
     if (finish.reason === "length" && calls.length > 0) {
       // Cut-off tool input must not run; the model sees why on the next step and can retry smaller.
       for (const { entry } of calls) this.finishTool(c, entry, "failed", "", "Not run: the reply was cut off at the model's output limit. Try a smaller step.");
       return { text, calls: [], failed: null, retry: true };
     }
-    if (finish.reason === "length" && text.length > 0) this.notice(c, turn, "info", "The reply was cut off at the model's output limit.");
+    if (finish.reason === "length" && text.length > 0) this.notice(c, turn, "info", "The reply was cut off at the model's output limit.", held);
     return { text, calls, failed: null };
   }
 
@@ -840,27 +966,54 @@ export class Harness {
       .map(([, tool]) => tool);
   }
 
-  toolSpecs(row: AgentSummary): ToolSpec[] {
-    const specs: ToolSpec[] = this.boxTools(row.id).map((tool) => tool.spec);
-    if (this.usesCloud(row)) specs.push(...cloudToolSpecs(this.deps.cloudConfig()?.kind ?? "headless"));
-    else for (const tool of this.deps.localTools()) specs.push({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.parameters } });
+  /**
+   * The tools the session's model is offered. A subagent gets fewer: none that ask the user,
+   * change memory or automations, write documents or start subagents (CHILD_REFUSED); an explore
+   * one only those that change nothing.
+   */
+  toolSpecs(row: AgentSummary, sessionId: string = MAIN_SESSION): ToolSpec[] {
+    const child = sessionId !== MAIN_SESSION ? this.subagents.typeOf(row.id, sessionId) : null;
+    const offered = (name: string, readOnly: boolean) => child == null || (CHILD_REFUSED[name] == null && (child === "general" || readOnly));
+    const specs: ToolSpec[] = this.boxTools(row.id)
+      .filter((tool) => offered(tool.spec.function.name, READ_ONLY_BOX_TOOLS.has(tool.spec.function.name)))
+      .map((tool) => tool.spec);
+    if (this.usesCloud(row)) specs.push(...cloudToolSpecs(this.deps.cloudConfig()?.kind ?? "headless").filter((spec) => offered(spec.function.name, CLOUD_TOOLS[spec.function.name]?.readOnly === true)));
+    else for (const tool of this.deps.localTools()) if (offered(tool.name, tool.readOnly)) specs.push({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.parameters } });
     for (const { qualifiedName, serverName, tool } of this.deps.mcp.readyTools()) {
+      if (!offered(sanitizeToolName(qualifiedName), tool.readOnly === true)) continue;
       specs.push({ type: "function", function: { name: sanitizeToolName(qualifiedName), description: `[${serverName}] ${tool.description}`.slice(0, 1024), parameters: tool.inputSchema } });
     }
     // A stable order keeps the request prefix identical across reconnects.
     return specs.sort((a, b) => a.function.name.localeCompare(b.function.name));
   }
 
-  private recordToolCall(c: Conversation, turn: number, step: number, call: ToolCall, engine?: "claude-code"): ToolCallEntry {
+  /** Why a subagent can't call this tool (it isn't offered one it calls anyway), or null. */
+  private childRefusal(c: Conversation, name: string): string | null {
+    const child = c.sessionId !== MAIN_SESSION ? this.subagents.typeOf(c.agentId, c.sessionId) : null;
+    if (child == null) return null;
+    if (CHILD_REFUSED[name] != null) return CHILD_REFUSED[name];
+    const row = this.deps.store.getAgent(c.agentId);
+    const known = BOX_TOOLS[name] != null || CLOUD_TOOLS[name] != null || this.deps.localTools().some((tool) => tool.name === name) || this.deps.mcp.readyTools().some((tool) => sanitizeToolName(tool.qualifiedName) === name);
+    if (row == null || !known || this.toolSpecs(row, c.sessionId).some((spec) => spec.function.name === name)) return null;
+    return child === "explore" ? `An explore subagent is read-only: it can't use ${name}. Report what would need changing in your final reply.` : `${name} isn't one of a subagent's tools.`;
+  }
+
+  private recordToolCall(c: Conversation, turn: number, step: number, call: ToolCall, engine?: "claude-code", held?: HeldSeqs | null): ToolCallEntry {
     const { args, error } = parseToolArgs(call.function.arguments);
-    const entry = this.create<ToolCallEntry>(c, turn, step, {
-      kind: "tool-call",
-      name: call.function.name,
-      status: "pending",
-      summary: this.summaryFor(c.agentId, call.function.name, args),
-      ...(engine != null ? { engine } : {}),
-      detail: { callId: call.id, args, output: "", error, image: null, startedAt: Date.now(), finishedAt: null },
-    });
+    const entry = this.create<ToolCallEntry>(
+      c,
+      turn,
+      step,
+      {
+        kind: "tool-call",
+        name: call.function.name,
+        status: "pending",
+        summary: this.summaryFor(c.agentId, call.function.name, args),
+        ...(engine != null ? { engine } : {}),
+        detail: { callId: call.id, args, output: "", error, image: null, startedAt: Date.now(), finishedAt: null },
+      },
+      held,
+    );
     this.commit(c, entry);
     return entry;
   }
@@ -884,6 +1037,9 @@ export class Harness {
     if (!this.current(c)) return finish("failed", "", "Interrupted.");
     this.patch(c, { currentActivity: { kind: "tool", tool: name, detail: entry.summary, callId: call.id } });
     if (entry.detail?.error != null) return finish("failed", "", entry.detail.error);
+    // A subagent calling a tool it isn't offered.
+    const refused = this.childRefusal(c, name);
+    if (refused != null) return finish("failed", "", refused);
     const args = entry.detail?.args ?? {};
     const signal = run.abort.signal;
     try {
@@ -903,6 +1059,7 @@ export class Harness {
           askUser: (prompt, options, allowCustom) => this.askUser(c, run, turn, step, prompt, options, allowCustom),
           showVisualization: (visual) => this.commit(c, this.create<SendMessageEntry>(c, turn, step, { kind: "send-message", message: visual })),
           pageChanged: (record, source, change) => this.pageChanged(agentId, record, source, change, "agent", { turn, step, ...(c.sessionId !== MAIN_SESSION ? { sessionId: c.sessionId } : {}), ...(c.epoch != null ? { epoch: c.epoch } : {}) }),
+          runSubagent: (spec) => this.subagents.run({ agentId, sessionId: c.sessionId, turn, step, callId: call.id }, spec, signal),
         });
         return finish(result.isError ? "failed" : "done", result.output, result.isError ? result.output.slice(0, 500) : null);
       }
@@ -965,7 +1122,7 @@ export class Harness {
         const cwd = this.localWorkspace(agentId);
         const tasks = this.deps.asyncTasks;
         // A background command that ends while the agent waits on it is the wait's to report.
-        const release = name === "await_command" ? tasks?.awaiting("local", Number(args.id)) : undefined;
+        const release = name === "await_command" ? tasks?.awaiting("local", Number(args.id), c.sessionId) : undefined;
         let told = false;
         let approval: ToolApproval | null = null;
         let answer: string | null = null;
@@ -998,6 +1155,7 @@ export class Harness {
             }
             if (result.kind === "ask-user") {
               if (answer != null) return finish("failed", "", "The tool asked the user twice.");
+              if (this.subagents.typeOf(agentId, c.sessionId) != null) return finish("failed", "", CHILD_REFUSED.ask_user);
               // An ask_user card in the chat (browser_wait_for_user has handed the user the agent browser meanwhile).
               answer = await this.askUser(c, run, turn, step, result.question, result.options.map((label) => ({ label, value: label })), true);
               this.patch(c, { currentActivity: { kind: "tool", tool: name, detail: entry.summary, callId: call.id } });
@@ -1012,8 +1170,9 @@ export class Harness {
                 tasks?.noteShell("local", result.task, this.deps.localMachine?.()?.hostname ?? null, {
                   told,
                   ...(name === "stop_command" ? { stoppedBy: "agent" as const } : {}),
-                  // The session that started it hears how it ends.
+                  // The session that started it hears how it ends; one that only waits for it or stops it doesn't take it over.
                   ...(c.sessionId !== MAIN_SESSION ? { sessionId: c.sessionId } : {}),
+                  ...(name === "run_shell" ? { started: true } : {}),
                 });
               }
               if (result.image != null) entry.detail!.image = this.saveImage(entry.id, result.image.mime, result.image.base64);
@@ -1038,6 +1197,9 @@ export class Harness {
 
   private async requestPermission(c: Conversation, run: Run, turn: number, step: number, toolEntry: ToolCallEntry, ask: PermissionAsk, approvalId?: string): Promise<Resolution> {
     const agentId = c.agentId;
+    // A background subagent fails it, unless the agent lets it ask (its card then goes to its parent's chat, as a foreground one's does).
+    const refused = c.sessionId !== MAIN_SESSION ? this.subagents.approvalRefusal(agentId, c.sessionId) : null;
+    if (refused != null) throw new Error(refused);
     const requestId = approvalId ?? `perm-${toolEntry.id}-${Date.now().toString(36)}`;
     const card = this.create<SendMessageEntry>(c, turn, step, {
       kind: "send-message",
@@ -1046,20 +1208,33 @@ export class Harness {
       message: { type: "local-tool-permission", ask: { ...ask, requestId, status: "pending", machineLabel: ask.machineLabel ?? os.hostname() } },
     });
     this.commit(c, card);
-    const row = this.patch(c, { awaitingUserResponse: { reason: "approval", reasonCopy: ask.title ?? ask.target, since: Date.now(), tabId: "chat" } });
-    this.activity(c, { agentId, name: row?.name ?? "Agent", kind: "needs-approval", preview: ask.title ?? ask.target });
+    // A Claude Code subagent's ask names it, as a subagent of the app's own does (Subagents.awaitingFor).
+    const what = `${ask.subagent != null ? `${ask.subagent.title}: ` : ""}${ask.title ?? ask.target}`;
+    const row = this.patch(c, this.waitingFor(c, { reason: "approval", reasonCopy: what, since: Date.now(), tabId: "chat" }));
+    this.activity(c, { agentId, name: row?.name ?? "Agent", kind: "needs-approval", preview: what });
 
     let resolution: Resolution;
     try {
       resolution = (await this.wait(c, card.id, requestId, "permission", run.abort.signal)) as Resolution;
     } catch (error) {
       this.setAskStatus(c, card, "expired");
-      this.patch(c, { awaitingUserResponse: null });
+      this.patch(c, this.waitingFor(c, null));
       throw error;
     }
     this.setAskStatus(c, card, resolution === "allow-once" ? "allowed" : resolution === "always" ? "always" : resolution === "never" ? "never" : "denied");
-    this.patch(c, { awaitingUserResponse: null, currentActivity: { kind: "tool", tool: toolEntry.name, detail: toolEntry.summary } });
+    this.patch(c, { ...this.waitingFor(c, null), currentActivity: { kind: "tool", tool: toolEntry.name, detail: toolEntry.summary } });
     return resolution;
+  }
+
+  /**
+   * What the session waits for the user for, once its own card or question is `own` (null: none
+   * now): that, or else what a subagent it started waits for. A child's wait and the session's
+   * own don't clear each other.
+   */
+  private waitingFor(c: Conversation, own: NonNullable<AgentSummary["awaitingUserResponse"]> | null): Pick<AgentSummary, "awaitingUserResponse"> {
+    if (own != null) this.ownAwaiting.set(c.key, own);
+    else this.ownAwaiting.delete(c.key);
+    return { awaitingUserResponse: this.ownAwaiting.get(c.key) ?? this.subagents.awaitingFor(c.agentId, c.sessionId) };
   }
 
   private setAskStatus(c: Conversation, card: SendMessageEntry, status: LocalToolPermissionAsk["status"]): void {
@@ -1071,12 +1246,12 @@ export class Harness {
   private async askUser(c: Conversation, run: Run, turn: number, step: number, prompt: string, options: ChoiceOption[], allowCustom: boolean): Promise<string> {
     const card = this.create<SendMessageEntry>(c, turn, step, { kind: "send-message", message: { type: "widget", widget: { prompt, options, allowCustom } } });
     this.commit(c, card);
-    const row = this.patch(c, { awaitingUserResponse: { reason: "question", reasonCopy: prompt, since: Date.now(), tabId: "chat" }, currentActivity: undefined });
+    const row = this.patch(c, { ...this.waitingFor(c, { reason: "question", reasonCopy: prompt, since: Date.now(), tabId: "chat" }), currentActivity: undefined });
     this.activity(c, { agentId: c.agentId, name: row?.name ?? "Agent", kind: "question", preview: prompt });
     try {
       return await this.wait(c, card.id, card.id, "widget", run.abort.signal);
     } finally {
-      this.patch(c, { awaitingUserResponse: null, currentActivity: { kind: "thinking" } });
+      this.patch(c, { ...this.waitingFor(c, null), currentActivity: { kind: "thinking" } });
     }
   }
 
@@ -1186,57 +1361,10 @@ export class Harness {
 
   // ---- transcript -> model conversation ----------------------------------------------------
 
-  /** Items in order of first appearance: user prompts (with attachments) and model steps grouped by (turn, step). */
-  private conversationItems(agentId: string, sessionId: string): Array<{ kind: "user"; message: MessageEntry; attachments: UserAttachmentEntry[] } | { kind: "step"; reply: MessageEntry | null; texts: string[]; calls: ToolCallEntry[] }> {
-    type UserItem = { kind: "user"; message: MessageEntry; attachments: UserAttachmentEntry[] };
-    type StepItem = { kind: "step"; reply: MessageEntry | null; texts: string[]; calls: ToolCallEntry[] };
-    const items: Array<UserItem | StepItem> = [];
-    const steps = new Map<string, StepItem>();
-    const userByTurn = new Map<number, UserItem>();
-    for (const entry of this.deps.store.entries(agentId, sessionId)) {
-      if (entry.kind === "message" && entry.role === "user") {
-        const item: UserItem = { kind: "user", message: entry, attachments: [] };
-        userByTurn.set(entry.turn, item);
-        items.push(item);
-      } else if (entry.kind === "user-attachment") {
-        userByTurn.get(entry.turn)?.attachments.push(entry);
-      } else if ((entry.kind === "message" && entry.role === "assistant") || entry.kind === "tool-call") {
-        const key = `${entry.turn}:${entry.step}`;
-        let item = steps.get(key);
-        if (item == null) {
-          item = { kind: "step", reply: null, texts: [], calls: [] };
-          steps.set(key, item);
-          items.push(item);
-        }
-        if (entry.kind === "tool-call") item.calls.push(entry);
-        else {
-          item.reply ??= entry;
-          if (entry.content.length > 0) item.texts.push(entry.content);
-        }
-      }
-    }
-    return items;
-  }
-
   buildConversation(agentId: string, sessionId: string = MAIN_SESSION): ConvItem[] {
-    const items = this.conversationItems(agentId, sessionId);
-    // Keep the newest items within the character budget, starting at a prompt.
-    let budget = CONTEXT_CHAR_BUDGET;
-    let start = items.length;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      budget -=
-        item.kind === "user"
-          ? item.message.content.length + (item.message.skill?.body.length ?? 0) + (item.message.replyQuote?.length ?? 0) + (item.message.pageEdits?.length ?? 0) * 300 + 500 + item.attachments.length * IMAGE_CHAR_COST
-          : item.texts.join("").length +
-            item.calls.reduce((n, c) => n + JSON.stringify(c.detail?.args ?? {}).length + Math.min(c.detail?.output.length ?? 0, outputLimit(c.name)) + 200 + (c.detail?.image != null ? IMAGE_CHAR_COST : 0), 0);
-      if (budget < 0) break;
-      start = i;
-    }
-    while (start < items.length && items[start].kind !== "user") start++;
-
+    const items = conversationItems(this.deps.store.entries(agentId, sessionId));
     const conversation: ConvItem[] = [];
-    for (const item of items.slice(start)) {
+    for (const item of items.slice(budgetStart(items))) {
       if (item.kind === "user") {
         conversation.push({ kind: "user", parts: this.userParts(item.message, item.attachments) });
         continue;
@@ -1346,10 +1474,13 @@ export class Harness {
       "- Use ask_user only when you are blocked on information or a decision that only the user has.",
       "- Messages that start with [Automation …] come from a schedule the user set up; do the task and report briefly.",
       "- Messages that start with [Background command …] come from the app, not the user: a command you left running has ended. Carry on with what it was for, or tell the user what happened if they're waiting on it.",
+      ...(subagentOf(sessionId) == null
+        ? ["- task runs a subagent: a helper with a fresh context of its own for a self-contained piece of work (a search across many files, reading many pages, a side task), so your own context stays on the user's request. Messages that start with [Subagent …] come from the app: a subagent you ran in the background has ended."]
+        : []),
       "- When you finish, summarize what you did and anything the user still needs to do.",
     ];
-    // A session other than the main one may have a section of its own (a group chat's room).
-    const section = sessionId !== MAIN_SESSION ? (this.deps.sessions?.instructions?.(row.id, sessionId) ?? null) : null;
+    // A session other than the main one may have a section of its own (a group chat's room, a subagent's).
+    const section = sessionId !== MAIN_SESSION ? (this.hooks(sessionId)?.instructions?.(row.id, sessionId) ?? null) : null;
     if (section != null && section.length > 0) lines.push("", ...section);
     const skills = this.invocableSkills(row.id);
     if (skills.length > 0) {
@@ -1380,7 +1511,10 @@ export class Harness {
     const session = (main ? row.claudeCodeSession : this.deps.store.sessionState(c.agentId, c.sessionId).claudeCodeSession) ?? null;
     const prompt = this.claudeCodePrompt(c, session);
     if (prompt == null) return { failed: null, text: "" };
-    const outcome = await engine.runTurn(this.engineHost(c, run, model), model, { prompt: prompt.text, sessionId: session?.id ?? null });
+    // Its first entry goes where the prompt was read, however late its output comes, so a prompt sent
+    // meanwhile sorts after it. Only the first: it asks for approvals and runs tools too, whose entries
+    // take their places as they come.
+    const outcome = await this.holding(c, 1, (held) => engine.runTurn(this.engineHost(c, run, model, held), model, { prompt: prompt.text, sessionId: session?.id ?? null }));
     const next = outcome.sessionId != null ? { id: outcome.sessionId, lastUserSeq: prompt.lastUserSeq } : null;
     // Started fresh meanwhile: the conversation has a Claude Code session of its own now (none, until its next turn).
     if (!this.current(c)) return { failed: outcome.failed, text: outcome.text };
@@ -1428,7 +1562,7 @@ export class Harness {
       "The chat renders Markdown, math between $$ … $$ (KaTeX; a single $ stays text) and ```mermaid diagrams. A message that replies to an earlier one starts with [Replying to …] and the quoted text.",
       "Messages that start with [Automation …] come from a schedule the user set up; do the task and report briefly.",
     ];
-    const section = sessionId !== MAIN_SESSION ? (this.deps.sessions?.instructions?.(row.id, sessionId) ?? null) : null;
+    const section = sessionId !== MAIN_SESSION ? (this.hooks(sessionId)?.instructions?.(row.id, sessionId) ?? null) : null;
     if (section != null && section.length > 0) lines.push(...section.map((line) => line.replace(/^## /, "")));
     const skills = this.invocableSkills(row.id);
     if (skills.length > 0) {
@@ -1458,7 +1592,7 @@ export class Harness {
     return tools;
   }
 
-  private engineHost(c: Conversation, run: Run, model: ResolvedModel): EngineHost {
+  private engineHost(c: Conversation, run: Run, model: ResolvedModel, held: HeldSeqs | null = null): EngineHost {
     const agentId = c.agentId;
     return {
       agentId,
@@ -1466,7 +1600,7 @@ export class Harness {
       workspace: () => this.deps.store.workspaceFor(agentId, this.deps.workspaceRoot()),
       agentNotes: () => this.claudeCodeNotes(this.requireAgent(agentId), c.sessionId),
       newStep: () => run.nextStep++,
-      beginReply: (step) => this.create<MessageEntry>(c, run.turn, step, { kind: "message", role: "assistant", content: "", isStreaming: true, modelRef: formatModelRef(model.ref) }),
+      beginReply: (step) => this.create<MessageEntry>(c, run.turn, step, { kind: "message", role: "assistant", content: "", isStreaming: true, modelRef: formatModelRef(model.ref) }, held),
       stream: (entry) => {
         if (entry.kind === "message" && entry.content.length > 0) this.patchQuiet(c, { isComposingMessage: true, currentActivity: undefined });
         this.stream(c, entry);
@@ -1476,25 +1610,31 @@ export class Harness {
         if (entry.kind === "message" && entry.content.length > 0) this.patch(c, { newestEntryId: entry.id, lastMessageId: entry.id, isComposingMessage: false });
       },
       createToolEntry: (step, name, summary, callId, args) => {
-        const entry = this.create<ToolCallEntry>(c, run.turn, step, {
-          kind: "tool-call",
-          name,
-          status: "pending",
-          summary,
-          engine: "claude-code",
-          detail: { callId, args, output: "", error: null, image: null, startedAt: Date.now(), finishedAt: null },
-        });
+        const entry = this.create<ToolCallEntry>(
+          c,
+          run.turn,
+          step,
+          {
+            kind: "tool-call",
+            name,
+            status: "pending",
+            summary,
+            engine: "claude-code",
+            detail: { callId, args, output: "", error: null, image: null, startedAt: Date.now(), finishedAt: null },
+          },
+          held,
+        );
         this.commit(c, entry);
         return entry;
       },
       finishToolEntry: (entry, status, output, error) => this.finishTool(c, entry, status, output, error),
-      notice: (tone, text) => this.notice(c, run.turn, tone, text),
+      notice: (tone, text) => this.notice(c, run.turn, tone, text, held),
       setActivity: (activity) => this.patch(c, { currentActivity: activity ?? undefined }),
       setTodos: (todos) => this.saveTodos(c, todos),
       requestApproval: (entry, ask) => this.requestPermission(c, run, entry.turn, entry.step, entry, ask),
       runAppTool: async (step, name, args) => {
         const call: ToolCall = { id: `app_${randomUUID()}`, type: "function", function: { name, arguments: JSON.stringify(args) } };
-        const entry = this.recordToolCall(c, run.turn, step, call, "claude-code");
+        const entry = this.recordToolCall(c, run.turn, step, call, "claude-code", held);
         await this.executeTool(c, run, call, entry);
         const detail = entry.detail!;
         return { output: entry.status === "done" ? detail.output : `Error: ${detail.error ?? "the tool failed"}`, isError: entry.status !== "done", image: detail.image != null ? readImage(detail.image) : null };
@@ -1502,17 +1642,60 @@ export class Harness {
       appTools: () => this.bridgedTools(agentId),
       grant: (key) => this.deps.store.claudeGrant(agentId, key),
       setGrant: (key, value) => this.deps.store.setClaudeGrant(agentId, key, value),
+      openSubagent: (toolUseId, input) => this.claudeSubagent(c, model, toolUseId, input),
+    };
+  }
+
+  /**
+   * One of Claude Code's subagents (a Task call in the session's run): its conversation, which
+   * starts with the prompt Claude Code gave it and is written as its stream messages come in.
+   */
+  private claudeSubagent(parent: Conversation, model: ResolvedModel, toolUseId: string, input: Record<string, unknown>): SubagentWriter | null {
+    if (!this.current(parent)) return null;
+    const opened = this.subagents.openClaudeChild(parent.agentId, parent.sessionId, toolUseId, input);
+    if (opened == null) return null;
+    const store = this.deps.store;
+    const c: Conversation = { ...conversation(parent.agentId, opened.sessionId), epoch: store.ordered(parent.agentId, opened.sessionId).epoch };
+    const record = this.subagents.record(parent.agentId, opened.sessionId)!;
+    const turn = 1;
+    let step = 0;
+    this.commit(c, this.create<MessageEntry>(c, turn, 0, { kind: "message", role: "user", content: opened.prompt, isStreaming: false, source: "user" }));
+    this.patch(c, { currentActivity: { kind: "thinking" } });
+    return {
+      subagent: { id: record.id, title: record.title, type: record.type, background: opened.background },
+      newStep: () => ++step,
+      beginReply: (at) => this.create<MessageEntry>(c, turn, at, { kind: "message", role: "assistant", content: "", isStreaming: true, modelRef: formatModelRef(model.ref) }),
+      stream: (entry) => this.stream(c, entry),
+      commit: (entry) => this.commit(c, entry),
+      createToolEntry: (at, name, summary, callId, args) => {
+        const entry = this.create<ToolCallEntry>(c, turn, at, { kind: "tool-call", name, status: "pending", summary, engine: "claude-code", detail: { callId, args, output: "", error: null, image: null, startedAt: Date.now(), finishedAt: null } });
+        this.commit(c, entry);
+        return entry;
+      },
+      finishToolEntry: (entry, status, output, error) => this.finishTool(c, entry, status, output, error),
+      notice: (tone, text) => this.notice(c, turn, tone, text),
+      setActivity: (activity) => this.patch(c, { currentActivity: activity ?? undefined }),
+      // Its todos are Claude Code's own.
+      setTodos: () => undefined,
+      end: (status, text) => {
+        this.flushThrottled();
+        this.patch(c, { isComposingMessage: false, currentActivity: undefined });
+        this.sessionLive.delete(c.key);
+        this.subagents.closeClaudeChild(parent.agentId, opened.sessionId, status, text);
+      },
     };
   }
 
   // ---- transcript & roster bookkeeping -----------------------------------------------------
 
-  private create<T extends TranscriptEntry>(c: Conversation, turn: number, step: number, body: NewEntry<T>): T {
+  /** A new entry with its id and seq; a model step's (a Claude Code turn's first) takes the next of the places it holds. */
+  private create<T extends TranscriptEntry>(c: Conversation, turn: number, step: number, body: NewEntry<T>, held?: HeldSeqs | null): T {
     const store = this.deps.store;
     const entries = store.entries(c.agentId, c.sessionId);
     let index = entries.filter((entry) => entry.turn === turn).length;
     while (store.hasEntry(c.agentId, `t${turn}s${index}`, c.sessionId)) index++;
-    const entry = { id: `t${turn}s${index}`, seq: store.nextSeq(c.agentId, c.sessionId), turn, step, timestampMs: Date.now(), ...body } as T;
+    const seq = held != null ? store.takeSeq(c.agentId, held, c.sessionId) : store.nextSeq(c.agentId, c.sessionId);
+    const entry = { id: `t${turn}s${index}`, seq, turn, step, timestampMs: Date.now(), ...body } as T;
     // A run winding down in a session deleted or started fresh under it writes nowhere.
     if (this.current(c)) store.upsertEntry(c.agentId, entry, false, c.sessionId); // reserve id and seq
     return entry;
@@ -1567,17 +1750,17 @@ export class Harness {
     const sent = publicEntry(structuredClone(entry));
     this.deps.emit("transcript", { type, agentId: c.agentId, entry: sent, ordered: this.deps.store.stamp(c.agentId, c.sessionId) });
     if (c.sessionId === MAIN_SESSION) for (const event of this.outline.changes(c.agentId, entry)) this.deps.emit("outline", event);
-    else this.deps.sessions?.entry?.(c.agentId, c.sessionId, sent);
+    else this.hooks(c.sessionId)?.entry?.(c.agentId, c.sessionId, sent);
   }
 
-  private notice(c: Conversation, turn: number, tone: NonNullable<NoticeEntry["tone"]>, text: string): void {
-    this.commit(c, this.create<NoticeEntry>(c, turn, 0, { kind: "notice", text, tone }));
+  private notice(c: Conversation, turn: number, tone: NonNullable<NoticeEntry["tone"]>, text: string, held?: HeldSeqs | null): void {
+    this.commit(c, this.create<NoticeEntry>(c, turn, 0, { kind: "notice", text, tone }, held));
   }
 
   /** "activity" (what main may notify the user of) for the main session; other sessions' is theirs to tell. */
   private activity(c: Conversation, payload: ActivityPayload): void {
     if (c.sessionId === MAIN_SESSION) this.deps.emit("activity", payload);
-    else this.deps.sessions?.activity?.(c.agentId, c.sessionId, payload);
+    else this.hooks(c.sessionId)?.activity?.(c.agentId, c.sessionId, payload);
   }
 
   /**
@@ -1599,7 +1782,7 @@ export class Harness {
     this.sessionLive.set(c.key, live);
     const fields = this.sessionFields(c.agentId);
     const row = Object.keys(fields).length > 0 ? this.patchAgent(c.agentId, fields) : (this.deps.store.getAgent(c.agentId) ?? null);
-    this.deps.sessions?.live?.(c.agentId, c.sessionId, { isRunning: this.runs.has(c.key), isComposingMessage: live.isComposingMessage, currentActivity: live.currentActivity, awaitingUserResponse: live.awaitingUserResponse });
+    this.hooks(c.sessionId)?.live?.(c.agentId, c.sessionId, { isRunning: this.runs.has(c.key), isComposingMessage: live.isComposingMessage, currentActivity: live.currentActivity, awaitingUserResponse: live.awaitingUserResponse });
     return row;
   }
 
@@ -1690,6 +1873,84 @@ function parseToolArgs(text: string): { args: Record<string, unknown>; error: st
   } catch (error) {
     return { args: {}, error: `Tool arguments were not valid JSON: ${describeError(error)}` };
   }
+}
+
+type UserItem = { kind: "user"; message: MessageEntry; attachments: UserAttachmentEntry[]; seq: number; entries: TranscriptEntry[] };
+type StepItem = { kind: "step"; reply: MessageEntry | null; texts: string[]; calls: ToolCallEntry[]; seq: number; entries: TranscriptEntry[] };
+
+/** Items in order of first appearance: user prompts (with attachments) and model steps grouped by (turn, step); `seq` is the first entry's, `entries` all of them. */
+function conversationItems(entries: TranscriptEntry[]): Array<UserItem | StepItem> {
+  const items: Array<UserItem | StepItem> = [];
+  const steps = new Map<string, StepItem>();
+  const userByTurn = new Map<number, UserItem>();
+  for (const entry of entries) {
+    if (entry.kind === "message" && entry.role === "user") {
+      const item: UserItem = { kind: "user", message: entry, attachments: [], seq: entry.seq, entries: [entry] };
+      userByTurn.set(entry.turn, item);
+      items.push(item);
+    } else if (entry.kind === "user-attachment") {
+      const item = userByTurn.get(entry.turn);
+      item?.attachments.push(entry);
+      item?.entries.push(entry);
+    } else if ((entry.kind === "message" && entry.role === "assistant") || entry.kind === "tool-call") {
+      const key = `${entry.turn}:${entry.step}`;
+      let item = steps.get(key);
+      if (item == null) {
+        item = { kind: "step", reply: null, texts: [], calls: [], seq: entry.seq, entries: [] };
+        steps.set(key, item);
+        items.push(item);
+      }
+      item.entries.push(entry);
+      if (entry.kind === "tool-call") item.calls.push(entry);
+      else {
+        item.reply ??= entry;
+        if (entry.content.length > 0) item.texts.push(entry.content);
+      }
+    }
+  }
+  return items;
+}
+
+/** The first item the model reads: the newest items within the character budget, starting at a prompt. */
+function budgetStart(items: Array<UserItem | StepItem>): number {
+  let budget = CONTEXT_CHAR_BUDGET;
+  let start = items.length;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    budget -=
+      item.kind === "user"
+        ? item.message.content.length + (item.message.skill?.body.length ?? 0) + (item.message.replyQuote?.length ?? 0) + (item.message.pageEdits?.length ?? 0) * 300 + 500 + item.attachments.length * IMAGE_CHAR_COST
+        : item.texts.join("").length +
+          item.calls.reduce((n, c) => n + JSON.stringify(c.detail?.args ?? {}).length + Math.min(c.detail?.output.length ?? 0, outputLimit(c.name)) + 200 + (c.detail?.image != null ? IMAGE_CHAR_COST : 0), 0);
+    if (budget < 0) break;
+    start = i;
+  }
+  while (start < items.length && items[start].kind !== "user") start++;
+  return start;
+}
+
+/** The entries the model reads: prompts, their attachments, replies and tool calls (hidden messages to the agent too). */
+const readByModel = (entry: TranscriptEntry) => entry.kind === "message" || entry.kind === "user-attachment" || entry.kind === "tool-call";
+
+/**
+ * What a task thread made from `root` inherits of the conversation: the entries the model reads, up
+ * to and including the root's (a prompt with its attachments, a model step with its tool calls), as
+ * far back as the model would read at that point. "writing" while a step it would inherit is still
+ * being written; "too-long" when the model can't read even the turn the root is in (its prompt and
+ * steps up to the root are over the context budget), which would leave the thread with nothing.
+ */
+export function forkedEntries(entries: TranscriptEntry[], root: TranscriptEntry): TranscriptEntry[] | "writing" | "too-long" {
+  // A prompt and a model step come whole or not at all, in the order the model reads them (where
+  // each first appears): a step's tool calls (and their results) are written after its reply, and a
+  // Claude Code turn's entries after its first can come after a prompt sent meanwhile.
+  const items = conversationItems(entries.filter(readByModel));
+  const at = items.findIndex((item) => item.entries.some((entry) => entry.id === root.id));
+  const upToRoot = items.slice(0, at >= 0 ? at + 1 : items.filter((item) => item.seq <= root.seq).length);
+  if (upToRoot.some((item) => item.entries.some((entry) => (entry.kind === "message" && entry.isStreaming) || (entry.kind === "tool-call" && entry.status === "pending")))) return "writing";
+  const start = budgetStart(upToRoot);
+  if (start >= upToRoot.length) return upToRoot.length > 0 ? "too-long" : [];
+  const inherited = new Set(upToRoot.slice(start).flatMap((item) => item.entries));
+  return entries.filter((entry) => inherited.has(entry));
 }
 
 function toolResultText(call: ToolCallEntry): string {

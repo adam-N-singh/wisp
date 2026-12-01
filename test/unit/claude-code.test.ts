@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { approveClaudeCodeRequest, type BridgeRunState, ClaudeCodeEngine, describeApproval, type EngineHost, type Resolution } from "../../src/box/claude-code";
+import { approveClaudeCodeRequest, type BridgeRunState, ClaudeCodeEngine, describeApproval, type EngineHost, type Resolution, type SubagentWriter } from "../../src/box/claude-code";
 import type { AgentTodo, MessageEntry, ToolCallEntry } from "../../src/shared/model";
 
 const dirs: string[] = [];
@@ -188,6 +188,174 @@ test("claude code engine: a subagent's tool that asked for approval gets its res
     ["tool", "thinking"],
     "the subagent's results leave the activity on its Task",
   );
+});
+
+/**
+ * Conversations of their own for Claude Code's subagents, as the harness gives them: what's written to
+ * each (`replies`, `tools` and `ended` across all of them). `onTool` hears each tool call a subagent makes.
+ */
+function fakeSubagent(onTool?: (callId: string, name: string, args: Record<string, unknown>) => void) {
+  let step = 0;
+  let seq = 0;
+  const opened: Array<{ toolUseId: string; input: Record<string, unknown> }> = [];
+  const replies: MessageEntry[] = [];
+  const tools: ToolCallEntry[] = [];
+  const ended: Array<[string, string]> = [];
+  const endedBy = new Map<string, [string, string]>();
+  const entry = <T>(body: object) => ({ id: `s${++seq}`, seq, turn: 1, step, timestampMs: Date.now(), ...body }) as T;
+  const writer = (toolUseId: string, input: Record<string, unknown>): SubagentWriter => ({
+    subagent: { id: `subagent-${toolUseId}`, title: String(input.description ?? ""), type: "general-purpose", background: input.run_in_background === true },
+    newStep: () => ++step,
+    beginReply: (at) => {
+      const reply = entry<MessageEntry>({ kind: "message", role: "assistant", content: "", isStreaming: true, step: at });
+      replies.push(reply);
+      return reply;
+    },
+    stream: () => undefined,
+    commit: () => undefined,
+    createToolEntry: (at, name, summary, callId, args) => {
+      const tool = entry<ToolCallEntry>({ kind: "tool-call", name, status: "pending", summary, step: at, engine: "claude-code", detail: { callId, args, output: "", error: null, image: null, startedAt: 0, finishedAt: null } });
+      tools.push(tool);
+      onTool?.(callId, name, args);
+      return tool;
+    },
+    finishToolEntry: (tool, status, output, error) => Object.assign(tool, { status, detail: { ...tool.detail!, output, error } }),
+    notice: () => undefined,
+    setActivity: () => undefined,
+    setTodos: () => undefined,
+    end: (status, text) => {
+      ended.push([status, text]);
+      endedBy.set(toolUseId, [status, text]);
+    },
+  });
+  return { open: (toolUseId: string, input: Record<string, unknown>) => (opened.push({ toolUseId, input }), writer(toolUseId, input)), opened, replies, tools, ended, endedBy };
+}
+
+test("claude code engine: a Task call's subagent gets a conversation of its own, which its stream messages go to and the Task's result ends; its tools' approvals still settle", async () => {
+  const { executable } = fakeClaude([
+    { type: "system", subtype: "init", session_id: "s-5", mcp_servers: [{ name: "wisp", status: "connected" }] },
+    { type: "assistant", parent_tool_use_id: null, message: { id: "msg_1", content: [{ type: "tool_use", id: "toolu_task", name: "Task", input: { description: "Install deps", prompt: "npm install", subagent_type: "general-purpose" } }] } },
+    { type: "stream_event", parent_tool_use_id: "toolu_task", event: { type: "message_start", message: { id: "msg_sub" } } },
+    { type: "stream_event", parent_tool_use_id: "toolu_task", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Installing." } } },
+    { type: "assistant", parent_tool_use_id: "toolu_task", message: { id: "msg_sub", content: [{ type: "text", text: "Installing." }, { type: "tool_use", id: "toolu_sub_bash", name: "Bash", input: { command: "npm install" } }] } },
+    { type: "stream_event", parent_tool_use_id: "toolu_task", event: { type: "message_stop" } },
+    { type: "user", parent_tool_use_id: "toolu_task", message: { content: [{ type: "tool_result", tool_use_id: "toolu_sub_bash", content: "added 1 package" }] } },
+    { type: "assistant", parent_tool_use_id: "toolu_task", message: { id: "msg_sub2", content: [{ type: "text", text: "Installed one package." }] } },
+    { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "toolu_task", content: [{ type: "text", text: "Installed." }] }] } },
+    // A second Task the run ends without a result from.
+    { type: "assistant", parent_tool_use_id: null, message: { id: "msg_2", content: [{ type: "text", text: "Checking too." }, { type: "tool_use", id: "toolu_task2", name: "Task", input: { description: "Check", prompt: "check" } }] } },
+    { type: "result", subtype: "success", is_error: false, result: "Checking too.", session_id: "s-5" },
+  ]);
+  const workspace = mkdtempSync(join(tmpdir(), "wisp-ws-"));
+  dirs.push(workspace);
+  // The bridge's card for the subagent's Bash, made while the CLI runs.
+  const approving = { ...bridge, register: (host: EngineHost, state: BridgeRunState) => (void approveClaudeCodeRequest(host, state, "Bash", { command: "npm install" }, "toolu_sub_bash"), "bridge-token") };
+  const fake = fakeHost(workspace);
+  const child = fakeSubagent();
+  await new ClaudeCodeEngine({ bridge: approving, tempDir: workspace, mcpServers: () => [], log: () => undefined }).runTurn(
+    { ...fake.host, openSubagent: child.open },
+    { kind: "claude-code", ref: { provider: "claude-code", model: "default" }, executable, effort: "default" },
+    { prompt: "install", sessionId: null },
+  );
+  assert.deepEqual(child.opened.map((open) => [open.toolUseId, open.input.description]), [["toolu_task", "Install deps"], ["toolu_task2", "Check"]]);
+  assert.deepEqual(child.replies.map((reply) => [reply.content, reply.isStreaming]), [["Installing.", false], ["Installed one package.", false]], "its replies are its conversation's");
+  assert.deepEqual(child.tools.map((tool) => [tool.name, tool.status, tool.detail?.output]), [["Bash", "done", "added 1 package"]]);
+  assert.deepEqual(child.ended, [["done", "Installed."], ["aborted", ""]], "the Task's result ends it; the run's end ends one without");
+  // The agent's own conversation: the approval card's call settles, the Task cards hold the reports, no subagent text.
+  assert.deepEqual(
+    fake.tools.map((tool) => [tool.name, tool.status, tool.detail?.output]),
+    [
+      ["Bash", "done", "added 1 package"],
+      ["Task", "done", "Installed."],
+      ["Task", "failed", ""],
+    ],
+  );
+  assert.deepEqual(fake.replies.map((reply) => reply.content), ["Checking too."]);
+});
+
+test("claude code engine: a tool call a subagent makes is recorded as the subagent's, so its approval names it", async () => {
+  const { executable } = fakeClaude([
+    { type: "system", subtype: "init", session_id: "s-6", mcp_servers: [{ name: "wisp", status: "connected" }] },
+    { type: "assistant", parent_tool_use_id: null, message: { id: "msg_1", content: [{ type: "tool_use", id: "toolu_task", name: "Task", input: { description: "Install deps", prompt: "npm install" } }] } },
+    { type: "assistant", parent_tool_use_id: "toolu_task", message: { id: "msg_sub", content: [{ type: "tool_use", id: "toolu_sub_bash", name: "Bash", input: { command: "npm install" } }] } },
+    { type: "user", parent_tool_use_id: "toolu_task", message: { content: [{ type: "tool_result", tool_use_id: "toolu_sub_bash", content: "added 1 package" }] } },
+    { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "toolu_task", content: "Installed." }] } },
+    { type: "result", subtype: "success", is_error: false, result: "Done.", session_id: "s-6" },
+  ]);
+  const workspace = mkdtempSync(join(tmpdir(), "wisp-ws-"));
+  dirs.push(workspace);
+  // The bridge's approve endpoint is called once Claude Code asks, which is after the subagent's tool call reached the stream.
+  let bridged: { host: EngineHost; state: BridgeRunState } | null = null;
+  const capturing = { ...bridge, register: (host: EngineHost, state: BridgeRunState) => ((bridged = { host, state }), "bridge-token") };
+  const asks: Array<Parameters<EngineHost["requestApproval"]>[1]> = [];
+  const child = fakeSubagent((callId, name, args) => {
+    if (bridged != null) void approveClaudeCodeRequest(bridged.host, bridged.state, name, args, callId);
+  });
+  const fake = fakeHost(workspace);
+  await new ClaudeCodeEngine({ bridge: capturing, tempDir: workspace, mcpServers: () => [], log: () => undefined }).runTurn(
+    { ...fake.host, openSubagent: child.open, requestApproval: async (_entry, ask) => (asks.push(ask), "allow-once") },
+    { kind: "claude-code", ref: { provider: "claude-code", model: "default" }, executable, effort: "default" },
+    { prompt: "install", sessionId: null },
+  );
+  assert.equal(asks.length, 1);
+  assert.deepEqual(asks[0].subagent, { id: "subagent-toolu_task", parentAgentId: "a1", title: "Install deps", type: "general-purpose" });
+  // The bridge's card settles from the subagent's result.
+  assert.deepEqual(fake.tools.map((tool) => [tool.name, tool.status]), [["Task", "done"], ["Bash", "done"]]);
+});
+
+test("claude code engine: a background subagent's Task result is its launch, not its end: its traffic goes on to it, and the run's end ends it", async () => {
+  const { executable } = fakeClaude([
+    { type: "system", subtype: "init", session_id: "s-7", mcp_servers: [{ name: "wisp", status: "connected" }] },
+    {
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        id: "msg_1",
+        content: [
+          { type: "tool_use", id: "toolu_watch", name: "Task", input: { description: "Watch the logs", prompt: "tail the logs", run_in_background: true } },
+          { type: "tool_use", id: "toolu_build", name: "Agent", input: { description: "Build", prompt: "build it", run_in_background: true } },
+        ],
+      },
+    },
+    // Both launch at once.
+    { type: "user", parent_tool_use_id: null, message: { content: [{ type: "tool_result", tool_use_id: "toolu_watch", content: "Async agent launched." }, { type: "tool_result", tool_use_id: "toolu_build", content: "Async agent launched." }] } },
+    { type: "assistant", parent_tool_use_id: "toolu_watch", message: { id: "msg_w1", content: [{ type: "tool_use", id: "toolu_tail", name: "Bash", input: { command: "tail log" } }] } },
+    { type: "user", parent_tool_use_id: "toolu_watch", message: { content: [{ type: "tool_result", tool_use_id: "toolu_tail", content: "all quiet" }] } },
+    { type: "assistant", parent_tool_use_id: "toolu_watch", message: { id: "msg_w2", content: [{ type: "text", text: "Nothing odd in the logs." }] } },
+    // The build is still waiting on its command when the run ends.
+    { type: "assistant", parent_tool_use_id: "toolu_build", message: { id: "msg_b1", content: [{ type: "tool_use", id: "toolu_make", name: "Bash", input: { command: "make" } }] } },
+    { type: "assistant", parent_tool_use_id: null, message: { id: "msg_2", content: [{ type: "text", text: "Both are on it." }] } },
+    { type: "result", subtype: "success", is_error: false, result: "Both are on it.", session_id: "s-7" },
+  ]);
+  const workspace = mkdtempSync(join(tmpdir(), "wisp-ws-"));
+  dirs.push(workspace);
+  const fake = fakeHost(workspace);
+  const child = fakeSubagent();
+  await new ClaudeCodeEngine({ bridge, tempDir: workspace, mcpServers: () => [], log: () => undefined }).runTurn(
+    { ...fake.host, openSubagent: child.open },
+    { kind: "claude-code", ref: { provider: "claude-code", model: "default" }, executable, effort: "default" },
+    { prompt: "start them", sessionId: null },
+  );
+  // Their launches settled the Task cards, without ending them or failing their tools.
+  assert.deepEqual(fake.tools.map((tool) => [tool.name, tool.status, tool.detail?.output]), [["Task", "done", "Async agent launched."], ["Agent", "done", "Async agent launched."]]);
+  assert.deepEqual(child.tools.map((tool) => [tool.name, tool.status, tool.detail?.output]), [["Bash", "done", "all quiet"], ["Bash", "failed", ""]]);
+  assert.deepEqual(child.replies.map((reply) => reply.content), ["Nothing odd in the logs."]);
+  // The run's end ended them: the one with nothing left waiting as done, with its last reply; the other aborted.
+  assert.deepEqual(child.endedBy.get("toolu_watch"), ["done", "Nothing odd in the logs."]);
+  assert.deepEqual(child.endedBy.get("toolu_build"), ["aborted", ""]);
+});
+
+test("claude code approvals: a tool one of its subagents calls asks with the subagent named", async () => {
+  const workspace = mkdtempSync(join(tmpdir(), "wisp-ws-"));
+  dirs.push(workspace);
+  const fake = fakeHost(workspace);
+  const asks: Array<Parameters<EngineHost["requestApproval"]>[1]> = [];
+  const host: EngineHost = { ...fake.host, requestApproval: async (_entry, ask) => (asks.push(ask), "allow-once") };
+  const state: BridgeRunState = { step: 1, toolEntries: new Map(), subagentTools: new Map([["toolu_sub", { id: "subagent-9", title: "Install deps", type: "general-purpose" }]]) };
+  await approveClaudeCodeRequest(host, state, "Bash", { command: "npm install" }, "toolu_sub");
+  await approveClaudeCodeRequest(host, state, "Bash", { command: "npm test" }, "toolu_own");
+  assert.deepEqual(asks[0].subagent, { id: "subagent-9", title: "Install deps", type: "general-purpose", parentAgentId: "a1" });
+  assert.equal(asks[1].subagent, undefined, "the agent's own call names no subagent");
 });
 
 test("claude code engine: a sign-in failure becomes an actionable notice and a resumed session reuses its id", async () => {
