@@ -1,10 +1,15 @@
 // What you can do with a message once it's in the conversation, from its hover toolbar: add a
 // reaction, reply with a quote, copy it, and on the agent's replies vote Good or Bad. Reactions
 // sit under the message as chips that toggle; a Bad vote asks for reasons. Changes show at once
-// and the box confirms them (store/transcripts.ts).
-import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { FEEDBACK_CATEGORIES, type FeedbackCategory, type MessageEntry, type Reaction, type TranscriptEntry } from "../../shared/model";
-import { startReply, toggleReaction, voteOnReply } from "../store/transcripts";
+// and the box confirms them (store/transcripts.ts). "More message actions" holds Create Thread,
+// in an agent's chat. Each takes the conversation's session: the agent's chat by default, or one
+// of its threads.
+import { type CSSProperties, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FEEDBACK_CATEGORIES, type FeedbackCategory, MAIN_SESSION, type MessageEntry, type Reaction, type TranscriptEntry } from "../../shared/model";
+import { openTask } from "../store/app";
+import { createThread } from "../store/tasks";
+import { composerSlot, startReply, toggleReaction, voteOnReply } from "../store/transcripts";
+import { Menu } from "./AgentMenu";
 import { focusComposer } from "./Composer";
 import { Icon } from "./icons";
 
@@ -43,45 +48,57 @@ function selectedText(container: HTMLElement | null): string {
 
 /**
  * The hover toolbar. `text` is what Copy copies (no Copy without it) and what Reply quotes, unless
- * part of the message is selected or `quote` says otherwise.
+ * part of the message is selected or `quote` says otherwise. `threadable` offers Create Thread.
  */
 export function MessageToolbar({
   agentId,
+  sessionId = MAIN_SESSION,
   entry,
   role,
   text,
   quote = text,
   container,
   votable = false,
+  threadable = false,
 }: {
   agentId: string;
+  sessionId?: string;
   entry: TranscriptEntry;
   role: "user" | "assistant";
   text: string;
   quote?: string;
   container: RefObject<HTMLElement | null>;
   votable?: boolean;
+  threadable?: boolean;
 }) {
   const [picking, setPicking] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [morePlace, setMorePlace] = useState<CSSProperties>({});
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<{ text: string; detail: string } | null>(null);
   const selection = useRef("");
   const reactButton = useRef<HTMLButtonElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
   const feedback = entry.kind === "message" ? entry.feedback : undefined;
 
   const fail = (text: string) => (cause: unknown) => {
-    setError({ text, detail: cause instanceof Error ? cause.message : String(cause) });
+    setError({ text, detail: cause instanceof Error ? cause.message.replace(/^[\w/-]+: /, "") : String(cause) });
     setTimeout(() => setError(null), 4_000);
   };
   const reply = () => {
-    startReply(agentId, { entryId: entry.id, quote: clip(selection.current || plainText(quote), QUOTE_LENGTH), role });
+    startReply(composerSlot(agentId, sessionId), { entryId: entry.id, quote: clip(selection.current || plainText(quote), QUOTE_LENGTH), role });
     focusComposer();
   };
-  const vote = (action: "up" | "down") => void voteOnReply(agentId, entry.id, feedback?.sentiment === action ? "revert" : action).catch(fail("Couldn’t save your vote."));
+  const vote = (action: "up" | "down") => void voteOnReply(agentId, entry.id, feedback?.sentiment === action ? "revert" : action, undefined, undefined, sessionId).catch(fail("Couldn’t save your vote."));
+  // The chat up to this message becomes the thread's context; the thread opens in place of the chat.
+  const thread = () => {
+    setMoreOpen(false);
+    void createThread(agentId, entry.id).then((task) => openTask(agentId, task.id), fail("Couldn’t create the thread."));
+  };
 
   return (
     <div
-      className={`message-toolbar${picking ? " message-toolbar--open" : ""}`}
+      className={`message-toolbar${picking || moreOpen ? " message-toolbar--open" : ""}`}
       role="toolbar"
       aria-label="Message actions"
       data-find-skip
@@ -124,6 +141,35 @@ export function MessageToolbar({
           </button>
         </>
       ) : null}
+      {threadable ? (
+        <>
+          <span className="message-toolbar__divider" />
+          <button
+            ref={moreButton}
+            type="button"
+            className="message-toolbar__button"
+            aria-label="More message actions"
+            title="More"
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            onClick={() => {
+              // Placed against the window, below the button or above it, so the conversation's scrolling doesn't clip it.
+              const rect = moreButton.current?.getBoundingClientRect();
+              if (rect != null) setMorePlace({ ...(rect.bottom + 80 < window.innerHeight ? { top: rect.bottom + 4 } : { bottom: window.innerHeight - rect.top + 4 }), left: Math.max(8, rect.right - 220) });
+              setMoreOpen((open) => !open);
+            }}
+          >
+            <Icon name="more" size={15} />
+          </button>
+          {moreOpen ? (
+            <Menu label="More message actions" trigger={moreButton} className="menu--row" style={morePlace} onClose={() => setMoreOpen(false)}>
+              <button type="button" role="menuitem" onClick={thread} title="A thread of its own, which starts from the conversation up to here">
+                <Icon name="listTodo" size={14} /> Create Thread
+              </button>
+            </Menu>
+          ) : null}
+        </>
+      ) : null}
       {error != null ? (
         <span className="message-toolbar__error" role="status" title={error.detail}>
           {error.text}
@@ -134,7 +180,7 @@ export function MessageToolbar({
           trigger={reactButton}
           onPick={(emoji) => {
             setPicking(false);
-            void toggleReaction(agentId, entry.id, emoji).catch(fail("Couldn’t add the reaction."));
+            void toggleReaction(agentId, entry.id, emoji, sessionId).catch(fail("Couldn’t add the reaction."));
           }}
           onClose={() => setPicking(false)}
         />
@@ -231,7 +277,7 @@ export function ReactionPicker({ trigger, onPick, onClose }: { trigger: RefObjec
 }
 
 /** Under a message: its reactions as chips that toggle the user's own, and the user's vote on a reply. */
-export function MessageFooter({ agentId, entry }: { agentId: string; entry: TranscriptEntry }) {
+export function MessageFooter({ agentId, sessionId = MAIN_SESSION, entry }: { agentId: string; sessionId?: string; entry: TranscriptEntry }) {
   const [picking, setPicking] = useState(false);
   const add = useRef<HTMLButtonElement>(null);
   const reactions = entry.reactions ?? [];
@@ -240,7 +286,7 @@ export function MessageFooter({ agentId, entry }: { agentId: string; entry: Tran
 
   const groups = new Map<string, Reaction[]>();
   for (const reaction of reactions) groups.set(reaction.emoji, [...(groups.get(reaction.emoji) ?? []), reaction]);
-  const react = (emoji: string) => void toggleReaction(agentId, entry.id, emoji).catch(() => undefined);
+  const react = (emoji: string) => void toggleReaction(agentId, entry.id, emoji, sessionId).catch(() => undefined);
 
   return (
     <div className="message-footer" data-find-skip>
@@ -278,12 +324,12 @@ export function MessageFooter({ agentId, entry }: { agentId: string; entry: Tran
           ) : null}
         </span>
       ) : null}
-      {feedback?.state === "voted" ? <FeedbackMark agentId={agentId} entryId={entry.id} feedback={feedback} /> : null}
+      {feedback?.state === "voted" ? <FeedbackMark agentId={agentId} sessionId={sessionId} entryId={entry.id} feedback={feedback} /> : null}
     </div>
   );
 }
 
-function FeedbackMark({ agentId, entryId, feedback }: { agentId: string; entryId: string; feedback: NonNullable<MessageEntry["feedback"]> }) {
+function FeedbackMark({ agentId, sessionId, entryId, feedback }: { agentId: string; sessionId: string; entryId: string; feedback: NonNullable<MessageEntry["feedback"]> }) {
   const label = feedback.sentiment === "up" ? "Good response" : "Bad response";
   const reasons = [...feedback.categories, ...(feedback.comment != null ? [`“${feedback.comment}”`] : [])].join(", ");
   return (
@@ -292,7 +338,7 @@ function FeedbackMark({ agentId, entryId, feedback }: { agentId: string; entryId
       className={`feedback-mark feedback-mark--${feedback.sentiment}`}
       aria-label={`You marked this a ${label.toLowerCase()}. Take the vote back`}
       title={`You marked this a ${label.toLowerCase()}${reasons.length > 0 ? `: ${reasons}` : ""} · click to take it back`}
-      onClick={() => void voteOnReply(agentId, entryId, "revert").catch(() => undefined)}
+      onClick={() => void voteOnReply(agentId, entryId, "revert", undefined, undefined, sessionId).catch(() => undefined)}
     >
       <Icon name={feedback.sentiment === "up" ? "thumbsUp" : "thumbsDown"} size={13} />
     </button>
@@ -300,7 +346,7 @@ function FeedbackMark({ agentId, entryId, feedback }: { agentId: string; entryId
 }
 
 /** After a Bad vote: the feedback reasons, an optional note, Submit or Skip. */
-export function FeedbackReasons({ agentId, entry }: { agentId: string; entry: MessageEntry }) {
+export function FeedbackReasons({ agentId, sessionId = MAIN_SESSION, entry }: { agentId: string; sessionId?: string; entry: MessageEntry }) {
   const feedback = entry.feedback;
   const [chosen, setChosen] = useState<FeedbackCategory[]>(feedback?.categories ?? []);
   const [note, setNote] = useState(feedback?.comment ?? "");
@@ -326,7 +372,7 @@ export function FeedbackReasons({ agentId, entry }: { agentId: string; entry: Me
   const submit = (categories: FeedbackCategory[], comment: string) => {
     setError(null);
     setThanked(true);
-    void voteOnReply(agentId, entry.id, "submit", categories, comment).catch((cause) => {
+    void voteOnReply(agentId, entry.id, "submit", categories, comment, sessionId).catch((cause) => {
       setThanked(false);
       setError(cause instanceof Error ? cause.message : String(cause));
     });

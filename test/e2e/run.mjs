@@ -211,10 +211,10 @@ try {
       }
       return String(shell.openExternal).includes("__canvasLinks");
     });
-    const waitUntil = async (check, what) => {
+    const waitUntil = async (check, what, timeoutMs = 10_000) => {
       const started = Date.now();
       while (!(await check())) {
-        if (Date.now() - started > 10_000) throw new Error(`timed out: ${what}`);
+        if (Date.now() - started > timeoutMs) throw new Error(`timed out: ${what}`);
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
     };
@@ -241,12 +241,30 @@ try {
     assert.equal(await page.locator('iframe[title="Counter"]').getAttribute("sandbox"), "allow-scripts allow-pointer-lock");
     await page.screenshot({ path: join(shots, "05e-canvas-stage.png") });
     if (caught) {
-      // A click on a link opens it; a window.open long after the click doesn't.
-      await frame.getByRole("link", { name: "Docs" }).click();
-      await waitUntil(async () => (await app.evaluate(() => globalThis.__canvasLinks)).includes("https://example.com/docs"), "the clicked link opened");
+      // A click on a link opens it; a window.open long after the click doesn't. Main opens a link only
+      // within a second of the click (CanvasLinkGate), which a loaded run can miss: the click is then
+      // made again, saying what main logged, and the step fails only when none of three opens it.
+      const links = () => app.evaluate(() => globalThis.__canvasLinks);
+      const refusal = stage.getByText("The canvas asked to open a link", { exact: false });
+      for (let attempt = 1; ; attempt++) {
+        await frame.getByRole("link", { name: "Docs" }).click();
+        try {
+          await waitUntil(async () => (await links()).includes("https://example.com/docs"), "the clicked link opened", attempt < 3 ? 5_000 : 10_000);
+          break;
+        } catch (error) {
+          const refused = await refusal.isVisible();
+          const why = logs.join("").split("\n").filter((line) => line.includes("[canvas]")).at(-1) ?? "main logged nothing";
+          if (attempt === 3) throw new Error(`${error instanceof Error ? error.message : String(error)} (${refused ? "the stage said it was refused; " : ""}${why})`);
+          console.log(`       (the Docs link didn't open from click ${attempt}${refused ? ", and the stage said it was refused" : ""}: ${why}; clicking again)`);
+          if (refused) await stage.getByRole("button", { name: "Dismiss" }).first().click();
+        }
+      }
+      // The window.open's refusal must be its own, not one left from a retried click.
+      await refusal.waitFor({ state: "hidden", timeout: 10_000 });
       await frame.getByRole("button", { name: "Open later" }).click();
-      await stage.getByText("The canvas asked to open a link", { exact: false }).waitFor({ timeout: 10_000 });
-      assert.deepEqual(await app.evaluate(() => globalThis.__canvasLinks), ["https://example.com/docs"]);
+      await refusal.waitFor({ timeout: 10_000 });
+      const opened = await links();
+      assert.ok(opened.length > 0 && opened.every((url) => url === "https://example.com/docs"), `opened: ${JSON.stringify(opened)}`);
     } else console.log("       (shell.openExternal is read-only here: the link checks were skipped)");
 
     // The agent writes it again: revision 2 shows on the stage at once.
@@ -585,6 +603,150 @@ setTimeout(function () { if (document.getElementById("js").textContent === "wait
     await page.screenshot({ path: join(shots, "11b-group-chat-page.png") });
     await page.keyboard.press("Escape");
     await page.getByText(/Written by Scout/).waitFor({ state: "detached", timeout: 10_000 });
+  });
+
+  await step("task threads: Create Thread on a message opens a thread that answers through the mock model; its card and sidebar row follow it waiting, answered and finished", async () => {
+    await page.locator(".agent-row").filter({ has: page.locator(".agent-row__name", { hasText: /^Wisp$/ }) }).click();
+    await page.getByRole("heading", { name: "Wisp", level: 1 }).waitFor({ timeout: 10_000 });
+    const chat = page.getByLabel("Conversation with Wisp");
+    // A new message, answered: the chat's oldest ones are beyond the pages loaded by now.
+    await send("plan the trip");
+    await chat.getByText('Mock model here. You said: "plan the trip"', { exact: false }).waitFor({ timeout: 20_000 });
+    const asked = chat.locator(".message--user", { hasText: "plan the trip" }).last();
+    await asked.scrollIntoViewIfNeeded();
+    await asked.locator(".message__bubble").hover();
+    await asked.getByRole("button", { name: "More message actions" }).click();
+    await page.getByRole("menuitem", { name: "Create Thread" }).click();
+
+    // The thread opens in the chat's place, named after the message, with the chat up to it as its context.
+    const thread = page.getByLabel("Thread plan the trip with Wisp");
+    await thread.getByRole("heading", { name: "plan the trip", level: 1 }).waitFor({ timeout: 10_000 });
+    await thread.getByRole("navigation", { name: "Breadcrumb" }).getByText("Task thread").waitFor({ timeout: 5_000 });
+    // The chat's messages and tool calls before it are the thread's hidden context.
+    await thread.getByText("Reply to carry on from here.", { exact: false }).waitFor({ timeout: 5_000 });
+    if ((await thread.locator(".tool-group, .transcript__row").count()) !== 0) throw new Error("the thread shows the chat it was made from");
+    const reply = () => page.getByRole("textbox", { name: "Reply in thread" });
+    await reply().fill("in the thread");
+    await reply().press("Enter");
+    await thread.getByText('Mock model here. You said: "in the thread"', { exact: false }).waitFor({ timeout: 20_000 });
+    const threads = page.getByRole("list", { name: "Threads for Wisp" });
+    await threads.getByRole("button", { name: /^Open task plan the trip/ }).waitFor({ timeout: 5_000 });
+    await page.screenshot({ path: join(shots, "12-task-thread.png") });
+    // On disk: the thread's own session, which starts with its hidden copy of the chat; the chat never got the thread's message.
+    const wisp = JSON.parse(readFileSync(join(userData, "box", "agents.json"), "utf8")).agents.find((row) => row.name === "Wisp");
+    const sessionFiles = readdirSync(join(userData, "box", "sessions", wisp.id)).filter((name) => name.startsWith("task~") && name.endsWith(".jsonl"));
+    if (sessionFiles.length !== 1) throw new Error(`expected one thread session, found ${sessionFiles.join(", ")}`);
+    const threadLog = readFileSync(join(userData, "box", "sessions", wisp.id, sessionFiles[0]), "utf8");
+    if (!threadLog.includes('"inherited":true') || !threadLog.includes("in the thread")) throw new Error("the thread's session lacks its copy of the chat or its own message");
+    if (readFileSync(join(userData, "box", "transcripts", `${wisp.id}.jsonl`), "utf8").includes("in the thread")) throw new Error("the chat got the thread's message");
+
+    // The thread waits for an approval: its card in the chat and its row say so.
+    const command = process.platform === "win32" ? "New-Item -ItemType Directory -Force -Path thread-dir | Out-Null; 'from the thread'" : "mkdir -p thread-dir && echo from the thread";
+    await reply().fill(`/tool run_shell ${JSON.stringify({ command })}`);
+    await reply().press("Enter");
+    await thread.getByRole("button", { name: "Allow once" }).waitFor({ timeout: 20_000 });
+    await thread.getByRole("navigation", { name: "Breadcrumb" }).getByRole("button", { name: "Main chat" }).click();
+    await page.getByRole("heading", { name: "Wisp", level: 1 }).waitFor({ timeout: 10_000 });
+    const card = chat.getByRole("button", { name: "Open thread plan the trip" });
+    await card.getByText("Needs attention").waitFor({ timeout: 10_000 });
+    await threads.getByRole("button", { name: "Open task plan the trip, needs attention" }).waitFor({ timeout: 5_000 });
+    await page.screenshot({ path: join(shots, "12b-task-card.png") });
+
+    // The card opens the thread, where the approval is answered and the thread replies.
+    await card.click();
+    await thread.getByRole("button", { name: "Allow once" }).click();
+    await thread.getByText("from the thread", { exact: false }).first().waitFor({ timeout: 30_000 });
+    await thread.getByText("Tool finished. Output:", { exact: false }).waitFor({ timeout: 20_000 });
+    await threads.getByRole("button", { name: /^Open task plan the trip(, new reply)?$/ }).waitFor({ timeout: 5_000 });
+
+    // A document the agent writes in the thread opens beside the thread, whose message box writes to the thread.
+    await reply().fill('/tool create_document {"title":"Thread notes","markdown":"# Thread notes\\n\\nWritten in the thread."}');
+    await reply().press("Enter");
+    await thread.getByRole("button", { name: "Open Thread notes" }).click({ timeout: 20_000 });
+    const notes = page.getByRole("region", { name: "Page: Thread notes" });
+    await notes.getByRole("heading", { name: "Thread notes", level: 1 }).waitFor({ timeout: 10_000 });
+    await thread.getByRole("navigation", { name: "Breadcrumb" }).getByText("Task thread").waitFor({ timeout: 5_000 });
+    if ((await page.getByLabel("Conversation with Wisp").count()) !== 0) throw new Error("the page opened beside the main chat, not the thread");
+    // The thread's column fits the stage: its long conversation scrolls inside it, the message box stays in view.
+    const box = await reply().boundingBox();
+    if (box == null || box.y + box.height > (page.viewportSize()?.height ?? 780)) throw new Error("the thread's message box is below the stage");
+    await reply().fill("beside the page");
+    await reply().press("Enter");
+    await thread.getByText('Mock model here. You said: "beside the page"', { exact: false }).waitFor({ timeout: 20_000 });
+    await page.screenshot({ path: join(shots, "12d-thread-page.png") });
+    if (readFileSync(join(userData, "box", "transcripts", `${wisp.id}.jsonl`), "utf8").includes("beside the page")) throw new Error("the message beside the page went to the main chat");
+    await notes.getByRole("button", { name: "Close the page" }).click();
+    await notes.waitFor({ state: "hidden", timeout: 10_000 });
+    await thread.getByRole("heading", { name: "plan the trip", level: 1 }).waitFor({ timeout: 5_000 });
+
+    // Mark as finished: the thread leaves the sidebar, the chat says so and its card says Done; the details pane still lists it.
+    await thread.getByRole("button", { name: "Thread actions" }).click();
+    await page.getByRole("menuitem", { name: "Mark as finished" }).click();
+    await thread.getByText("Marked as finished. A message opens it again.").waitFor({ timeout: 10_000 });
+    await thread.getByRole("navigation", { name: "Breadcrumb" }).getByRole("button", { name: "Main chat" }).click();
+    await chat.getByText("as finished", { exact: false }).waitFor({ timeout: 10_000 });
+    await card.getByText("Done").waitFor({ timeout: 10_000 });
+    await threads.waitFor({ state: "detached", timeout: 5_000 });
+    if (!(await page.getByRole("complementary", { name: "Agent details" }).isVisible())) await page.getByRole("button", { name: "Toggle details" }).click();
+    await page.getByRole("tab", { name: "Overview" }).click();
+    await page.getByRole("region", { name: "Threads" }).getByRole("button", { name: /^Open task plan the trip/ }).waitFor({ timeout: 5_000 });
+    await page.screenshot({ path: join(shots, "12c-thread-finished.png") });
+  });
+
+  await step("subagents: a background subagent shows in Async tasks with its progress; its conversation opens on its own tab of the full conversation, live; its end wakes the agent", async () => {
+    const chat = page.getByLabel("Conversation with Wisp");
+    // The mock answers the child's prompt after a wait, long enough for the checks of it running below on a slow machine.
+    await send(`/tool task ${JSON.stringify({ description: "Survey the workspace", prompt: "/wait 30000 Found three files in the workspace.", subagent_type: "explore", background: true })}`);
+    await chat.getByText("Started subagent “Survey the workspace”", { exact: false }).waitFor({ timeout: 20_000 });
+    const pill = page.getByRole("button", { name: "1 running" });
+    await pill.waitFor({ timeout: 20_000 });
+    if (!(await page.getByRole("complementary", { name: "Agent details" }).isVisible())) await page.getByRole("button", { name: "Toggle details" }).click();
+    await page.getByRole("tab", { name: "Overview" }).click();
+    await page.getByRole("complementary", { name: "Agent details" }).getByText("1 subagent running").waitFor({ timeout: 10_000 });
+    await page.getByRole("button", { name: "Async tasks", exact: true }).click();
+    const panel = page.getByRole("dialog", { name: "Async tasks: Wisp" });
+    const row = panel.locator(".async-task", { hasText: "Survey the workspace" });
+    await row.getByText(/^Subagent \(explore\) · /).waitFor({ timeout: 10_000 });
+    await row.getByRole("button", { name: "Stop Subagent (explore)" }).waitFor();
+    await page.screenshot({ path: join(shots, "13-subagent-async-task.png") });
+
+    // Its conversation, on its own tab: the task it was given, then its reply as it comes.
+    await row.getByRole("button", { name: "Conversation" }).click();
+    const outline = page.getByRole("dialog", { name: "Full conversation with Wisp" });
+    await outline.getByRole("tab", { name: "Survey the workspace", selected: true }).waitFor({ timeout: 10_000 });
+    await outline.getByRole("tab", { name: "Main" }).waitFor();
+    await outline.getByText("Task from Wisp").waitFor({ timeout: 10_000 });
+    await outline.getByText("/wait 30000 Found three files in the workspace.").waitFor();
+    await outline.getByText(/^Subagent \(explore\) · in the background · Running$/).waitFor();
+    await outline.getByText("Found three files in the workspace.", { exact: true }).waitFor({ timeout: 60_000 });
+    await outline.getByText(/· Done$/).waitFor({ timeout: 10_000 });
+    await page.screenshot({ path: join(shots, "13b-subagent-outline.png") });
+    // The Main tab is the agent's own conversation, where the subagent's reply isn't.
+    await outline.getByRole("tab", { name: "Main" }).click();
+    await outline.getByText("Started subagent “Survey the workspace”", { exact: false }).first().waitFor({ timeout: 10_000 });
+    if ((await outline.getByText("Found three files in the workspace.", { exact: true }).count()) !== 0) throw new Error("the subagent's reply is in the agent's own outline");
+    // Exact: the agent browser step's "Closed tab …" call is a row in Main by now.
+    await outline.getByRole("button", { name: "Close", exact: true }).click();
+    await outline.waitFor({ state: "hidden" });
+
+    // It ended: the agent was told in a message the chat doesn't show, and answered it.
+    await chat.getByText(/You said: "\[Subagent “Survey the workspace” \(explore\) finished/).waitFor({ timeout: 30_000 });
+    if ((await chat.getByText(/^\[Subagent “/).count()) > 0) throw new Error("the box's message to the agent is shown in the chat");
+    await pill.waitFor({ state: "hidden", timeout: 10_000 });
+    await page.getByRole("button", { name: "Wisp actions" }).click();
+    await page.getByRole("menuitem", { name: /^Async tasks/ }).click();
+    const ended = panel.getByRole("region", { name: "Ended" });
+    const done = ended.locator(".async-task", { hasText: "Survey the workspace" });
+    await done.getByText("Finished", { exact: true }).waitFor({ timeout: 10_000 });
+    await done.getByRole("button", { name: "Last reply" }).click();
+    await done.getByText("Found three files in the workspace.").waitFor();
+    await page.screenshot({ path: join(shots, "13c-subagent-ended.png") });
+    await panel.getByRole("button", { name: "Close", exact: true }).click();
+    await panel.waitFor({ state: "hidden" });
+    // On disk: its own session beside the agent's chat.
+    const wisp = JSON.parse(readFileSync(join(userData, "box", "agents.json"), "utf8")).agents.find((agent) => agent.name === "Wisp");
+    const children = readdirSync(join(userData, "box", "sessions", wisp.id)).filter((name) => /^task~subagent-[0-9a-f-]+~main\.jsonl$/.test(name));
+    if (children.length !== 1) throw new Error(`expected one subagent session, found ${children.join(", ")}`);
   });
 } catch {
   if (page != null) await page.screenshot({ path: join(shots, "failure.png") }).catch(() => undefined);

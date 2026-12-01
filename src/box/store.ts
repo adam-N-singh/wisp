@@ -3,11 +3,14 @@
 //   transcripts/<agentId>.jsonl      one JSON object per line: {epoch, entry} upserts (folded by id)
 //                                    or {epoch, cleared: true}: the agent's main session
 //   todos/<agentId>.json             AgentTodo[]
-//   sessions/<agentId>/<session>.jsonl        another session's transcript (`group:<roomId>`, later
-//                                    `task:<id>`), the same way; the file is the id with ":" as "~"
+//   sessions/<agentId>/<session>.jsonl        another session's transcript (`group:<roomId>`,
+//                                    `task:<id>`, or a subagent's `task:<id>:<parent>`), the same way;
+//                                    the file is the id with ":" as "~"
 //   sessions/<agentId>/<session>.todos.json   its todos
 //   sessions/<agentId>/index.json    {schemaVersion, sessions: {sessionId: SessionState}}: what else a
-//                                    session keeps (its Claude Code session)
+//                                    session keeps (its Claude Code session; a task thread's session,
+//                                    the thread: its name, status, pin, unread reply, root message; a
+//                                    subagent's, the subagent: its type, title, prompt, status, result)
 //   automations.json                 {schemaVersion, automations: Automation[]}
 //   skills/<agentId>/<skillId>.md    a SKILL.md: `name` and `description` front matter, then the instructions
 //                                    (a .md file added by hand is picked up on the next start)
@@ -58,10 +61,11 @@ import { join } from "node:path";
 import { type BotTemplate, type BotTemplateVersionInfo, readBotTemplate, SHARE_ID_PATTERN } from "../shared/bot-template";
 import type { LocalMachine } from "../shared/gateway-protocol";
 import { isPluginName, parsePluginId } from "../shared/marketplace";
-import { type AgentMemory, type AgentSummary, type AgentTodo, type Automation, isSessionId, MAIN_SESSION, type McpServerConfig, type OrderedStamp, type Skill, type TranscriptEntry, transcriptReplicaKey } from "../shared/model";
+import { type AgentMemory, type AgentSummary, type AgentTask, type AgentTodo, type Automation, isSessionId, MAIN_SESSION, type McpServerConfig, type OrderedStamp, type Skill, type TranscriptEntry, transcriptReplicaKey } from "../shared/model";
 import { type PageAuthor, type PageKind, pageKindOf } from "../shared/pages";
 import { replaceFileSync } from "../shared/replace-file";
 import type { AsyncTaskRecord } from "./async-tasks";
+import type { SubagentRecord } from "./subagents";
 import { describeCron } from "./cron";
 import type { IndexedPlugin, MarketplaceIndex, MarketplaceRecord } from "./marketplace";
 import { parseSkillFile, skillFileText, skillFromMarkdown } from "./skills";
@@ -102,7 +106,17 @@ export interface PageRecord {
 export interface SessionState {
   /** The Claude Code session it continues, and the last user message that has seen (the main session's is on the agent's row). */
   claudeCodeSession?: { id: string; lastUserSeq: number } | null;
+  /** A task thread's session: the thread (threads.ts). */
+  task?: TaskRecord;
+  /** A subagent's session: the subagent (subagents.ts). */
+  subagent?: SubagentRecord;
 }
+
+/**
+ * A task thread as the box keeps it: `AgentTask` without its session and live state, plus what the
+ * agent's chat was last told of it once it was finished (when, and the reply it was told of).
+ */
+export type TaskRecord = Omit<AgentTask, "sessionId" | "isRunning" | "isComposingMessage" | "currentActivity" | "awaitingUserResponse"> & { chatTold?: { atMs: number; entryId: string | null } };
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const PAGE_FILE_PATTERN = /^[0-9a-f]{64}\.(md|html)$/;
@@ -164,6 +178,17 @@ interface Transcript {
   lineCount: number;
   /** Its log file. */
   file: string;
+  /** Places kept for entries not written yet (`holdSeqs`): entries made meanwhile sort after them. */
+  held: Set<HeldSeqs>;
+}
+
+/**
+ * Places in a session's order kept for entries written later, from `next` up to `end`: a model step's,
+ * from when its request went out. Entries made meanwhile get seqs from `end` on.
+ */
+export interface HeldSeqs {
+  next: number;
+  readonly end: number;
 }
 
 /**
@@ -267,7 +292,7 @@ export class BoxStore {
   constructor(readonly dataDir: string) {
     for (const sub of ["transcripts", "todos", "attachments", "workspaces", "skills", "memories", "templates", "pages", "marketplaces", "plugins"]) mkdirSync(join(dataDir, sub), { recursive: true });
     for (const agent of readJson<{ agents?: AgentSummary[] }>(join(dataDir, "agents.json"), {}).agents ?? []) {
-      this.agents.set(agent.id, { ...agent, isRunning: false, isComposingMessage: false, currentActivity: undefined, awaitingUserResponse: null, asyncTaskCount: undefined, runningSessionIds: undefined, awaitingSessionIds: undefined });
+      this.agents.set(agent.id, { ...agent, isRunning: false, isComposingMessage: false, currentActivity: undefined, awaitingUserResponse: null, asyncTaskCount: undefined, asyncSubagentCount: undefined, runningSessionIds: undefined, awaitingSessionIds: undefined });
     }
     this.automations = readJson<{ automations?: Automation[] }>(join(dataDir, "automations.json"), {}).automations ?? [];
     for (const agentId of readdirSync(join(dataDir, "skills"))) this.loadSkills(agentId);
@@ -389,7 +414,7 @@ export class BoxStore {
     let transcript = this.transcripts.get(key);
     if (transcript != null) return transcript;
     const file = sessionId === MAIN_SESSION ? join(this.dataDir, "transcripts", `${agentId}.jsonl`) : join(this.sessionDir(agentId, sessionId), `${sessionFileName(sessionId)}.jsonl`);
-    transcript = { epoch: `${this.bootId}:${randomUUID()}`, sequence: 0, entries: [], byId: new Map(), lineCount: 0, file };
+    transcript = { epoch: `${this.bootId}:${randomUUID()}`, sequence: 0, entries: [], byId: new Map(), lineCount: 0, file, held: new Set() };
     if (existsSync(file)) {
       for (const line of readFileSync(file, "utf8").split("\n")) {
         if (line.trim().length === 0) continue;
@@ -411,14 +436,21 @@ export class BoxStore {
     return transcript;
   }
 
+  /**
+   * Entries stay in seq order. One written into a place held for it (a model step's) goes before
+   * those made while it was held; its log line comes after theirs, and a reload sorts it back.
+   */
   private fold(transcript: Transcript, entry: TranscriptEntry): void {
     const index = transcript.byId.get(entry.id);
-    if (index == null) {
-      transcript.byId.set(entry.id, transcript.entries.length);
-      transcript.entries.push(entry);
-    } else {
+    if (index != null) {
       transcript.entries[index] = entry;
+      return;
     }
+    const entries = transcript.entries;
+    let at = entries.length;
+    while (at > 0 && entries[at - 1].seq > entry.seq) at--;
+    entries.splice(at, 0, entry);
+    for (let i = at; i < entries.length; i++) transcript.byId.set(entries[i].id, i);
   }
 
   entries(agentId: string, sessionId: string = MAIN_SESSION): TranscriptEntry[] {
@@ -447,9 +479,35 @@ export class BoxStore {
     return this.ordered(agentId, sessionId);
   }
 
+  /** The seq for a new entry: after every entry, and after the places held for entries not written yet. */
   nextSeq(agentId: string, sessionId: string = MAIN_SESSION): number {
-    const entries = this.transcript(agentId, sessionId).entries;
-    return entries.length === 0 ? 1 : entries[entries.length - 1].seq + 1;
+    const transcript = this.transcript(agentId, sessionId);
+    const entries = transcript.entries;
+    let next = (entries.length === 0 ? 0 : entries[entries.length - 1].seq) + 1;
+    for (const held of transcript.held) next = Math.max(next, held.end);
+    return next;
+  }
+
+  /**
+   * Keeps the next `count` seqs for entries written later (`takeSeq`; `releaseSeqs` when done), so
+   * entries made meanwhile sort after them all. With none made meanwhile, the seqs are as without it.
+   */
+  holdSeqs(agentId: string, count: number, sessionId: string = MAIN_SESSION): HeldSeqs {
+    const next = this.nextSeq(agentId, sessionId);
+    const held: HeldSeqs = { next, end: next + count };
+    this.transcript(agentId, sessionId).held.add(held);
+    return held;
+  }
+
+  /** The next held seq; once they're used up (or the session was started fresh or deleted since), the next one as usual. */
+  takeSeq(agentId: string, held: HeldSeqs, sessionId: string = MAIN_SESSION): number {
+    if (held.next < held.end && this.transcripts.get(sessionKey(agentId, sessionId))?.held.has(held) === true) return held.next++;
+    return this.nextSeq(agentId, sessionId);
+  }
+
+  /** Stops holding the places left (entries made from now on sort after what's there). */
+  releaseSeqs(agentId: string, held: HeldSeqs, sessionId: string = MAIN_SESSION): void {
+    this.transcripts.get(sessionKey(agentId, sessionId))?.held.delete(held);
   }
 
   nextTurn(agentId: string, sessionId: string = MAIN_SESSION): number {
@@ -474,6 +532,8 @@ export class BoxStore {
     transcript.sequence = 0;
     transcript.entries = [];
     transcript.byId.clear();
+    // A run winding down writes nowhere now: its held places don't push the fresh conversation's seqs.
+    transcript.held.clear();
     if (sessionId !== MAIN_SESSION) mkdirSync(this.sessionDir(agentId, sessionId), { recursive: true });
     writeFileSync(transcript.file, `${JSON.stringify({ epoch: transcript.epoch, cleared: true })}\n`);
     transcript.lineCount = 1;
@@ -526,6 +586,16 @@ export class BoxStore {
     const dir = this.sessionDir(agentId, sessionId);
     mkdirSync(dir, { recursive: true });
     writeJsonSync(join(dir, "index.json"), { schemaVersion: 1, sessions: { ...this.sessionStates(agentId), [sessionId]: state } });
+  }
+
+  /** The agent's task threads, by their sessions' ids, in one read. */
+  taskRecords(agentId: string): Array<{ sessionId: string; task: TaskRecord }> {
+    return Object.entries(this.sessionStates(agentId)).flatMap(([sessionId, state]) => (sessionId.startsWith("task:") && isSessionId(sessionId) && state.task != null ? [{ sessionId, task: state.task }] : []));
+  }
+
+  /** The agent's subagents, by their sessions' ids, in one read. */
+  subagentRecords(agentId: string): Array<{ sessionId: string; subagent: SubagentRecord }> {
+    return Object.entries(this.sessionStates(agentId)).flatMap(([sessionId, state]) => (sessionId.startsWith("task:") && isSessionId(sessionId) && state.subagent != null ? [{ sessionId, subagent: state.subagent }] : []));
   }
 
   private sessionStates(agentId: string): Record<string, SessionState> {

@@ -4,6 +4,7 @@ import {
   type AgentMemory,
   type AgentSummary,
   type Automation,
+  MAIN_SESSION,
   MAX_MEMORY_TEXT,
   MEMORY_BUDGET,
   memoryImportPrompt,
@@ -11,13 +12,14 @@ import {
   type Skill,
   skillCommand,
   type SkillSpec,
+  taskSessionId,
   type ToolCallEntry,
 } from "../../shared/model";
 import type { AgentBrowserState, ScreenCapture } from "../../shared/edges";
 import { desktop, gateway, main } from "../bridge";
 import { slashCommand } from "../skill-menu";
-import { openAsyncTasks, openConnectApps, openDialog } from "../store/app";
-import { automations, loadAutomations, loadMemories, loadSkills, loadTodos, memories, setAutomations, setMemories, setSkills, skills, todos } from "../store/agent-data";
+import { app, openAsyncTasks, openConnectApps, openDialog } from "../store/app";
+import { automations, loadAutomations, loadMemories, loadSkills, loadTodos, memories, setAutomations, setMemories, setSkills, skills, todos, todosKey } from "../store/agent-data";
 import { layout, updateLayout, type InfoTab } from "../store/layout";
 import { effectiveModel, modelLabel, modelSettings } from "../store/models";
 import { useStore } from "../store/store";
@@ -27,6 +29,7 @@ import { GroupDetails } from "./GroupChat";
 import { Icon } from "./icons";
 import { LibrarySection } from "./PageCard";
 import { CloudControls } from "./SettingsView";
+import { ThreadsSection } from "./Threads";
 
 // Memory opens from Overview, which stays selected while it shows: a fifth tab doesn't fit the
 // pane's default 320 px.
@@ -84,13 +87,18 @@ function AgentDetails({ agent }: { agent: AgentSummary }) {
 }
 
 function Overview({ agent }: { agent: AgentSummary }) {
-  const list = useStore(todos, (state) => state[agent.id]);
+  // While one of the agent's threads is open, the todo list is the thread's.
+  const taskId = useStore(app, (state) => (state.agentId === agent.id ? state.taskId : null));
+  const sessionId = taskId != null ? taskSessionId(taskId) : MAIN_SESSION;
+  const list = useStore(todos, (state) => state[todosKey(agent.id, sessionId)]);
   const settings = useStore(modelSettings);
   const [workspace, setWorkspace] = useState<string | null>(null);
   useEffect(() => {
-    void loadTodos(agent.id);
     void main.getAppInfo().then((info) => setWorkspace(`${info.workspaceRoot}${info.platform === "win32" ? "\\" : "/"}${agent.id}`));
   }, [agent.id]);
+  useEffect(() => {
+    void loadTodos(agent.id, sessionId);
+  }, [agent.id, sessionId]);
 
   return (
     <div className="overview">
@@ -111,12 +119,13 @@ function Overview({ agent }: { agent: AgentSummary }) {
           {agent.model == null ? " (app default)" : ""}
         </p>
       </section>
+      <ThreadsSection agent={agent} />
       <MemorySummary agent={agent} />
       <LibrarySection agent={agent} />
       <section>
-        <h3>Todo list</h3>
+        <h3>{taskId != null ? "The thread’s todo list" : "Todo list"}</h3>
         {list == null || list.length === 0 ? (
-          <p className="muted">The agent’s plan for multi-step work shows up here.</p>
+          <p className="muted">{taskId != null ? "The agent’s plan for multi-step work in this thread shows up here." : "The agent’s plan for multi-step work shows up here."}</p>
         ) : (
           <ul className="todo-list">
             {list.map((todo) => (
@@ -130,7 +139,7 @@ function Overview({ agent }: { agent: AgentSummary }) {
       </section>
       <section>
         <h3>Background work</h3>
-        <p className="muted">{(agent.asyncTaskCount ?? 0) > 0 ? backgroundText(agent) : "Commands the agent leaves running show up here."}</p>
+        <p className="muted">{(agent.asyncTaskCount ?? 0) > 0 ? backgroundText(agent) : "Commands and subagents the agent leaves running show up here."}</p>
         <button type="button" className="button button--small overview__tasks" onClick={() => openAsyncTasks(agent.id)}>
           <Icon name="terminal" size={14} /> Async tasks
         </button>

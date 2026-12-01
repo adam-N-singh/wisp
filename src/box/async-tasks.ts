@@ -1,8 +1,8 @@
 // Background work agents leave running: async tasks (`readAsyncTasks`, `AsyncTaskInfo`, the
-// "background-work" channel, the "Async tasks" panel). For now that is background commands
-// (`kind` "shell"), on the user's PC, where the local-exec daemon runs them
-// (src/local-exec/background.ts), or on the cloud computer, where this box runs them; `kind`
-// leaves room for subagents.
+// "background-work" channel, the "Async tasks" panel). That is background commands (`kind`
+// "shell"), on the user's PC, where the local-exec daemon runs them (src/local-exec/background.ts),
+// or on the cloud computer, where this box runs them; and background subagents (`kind`
+// "subagent", below).
 //
 // The box keeps a record of each (tasks.json). The daemon reports a command's start and end as
 // they happen, and its whole list each time it registers, so what changed while the PC was
@@ -22,6 +22,11 @@
 // Beside the running list, the box lists the tasks that ended in the last week
 // (`getEndedAsyncTasks`, the panel's Ended section) and stops all of an agent's at once
 // (`cancelAllAsyncTasks`), each told to the agent as one Stop is.
+//
+// Other kinds of background work keep their own records and join the lists as a source
+// (`addSource`): background subagents (subagents.ts), whose ids start "subagent:". Their running
+// ones count in `asyncTaskCount` too (and in `asyncSubagentCount`), and Stop and the output reads
+// go to the source.
 import {
   type AwaitOutcome,
   type BackgroundShellStatus,
@@ -78,6 +83,19 @@ export interface AsyncTaskRecord {
   notified: boolean;
   /** The PC's daemon no longer keeps its log (it dropped the command from its list). */
   logGone?: boolean;
+}
+
+/** Background work of another kind, with records of its own, listed beside the commands. */
+export interface AsyncTaskSource {
+  /** What its tasks' ids start with ("subagent:"). */
+  prefix: string;
+  /** The agent's running ones. */
+  running(agentId: string): AsyncTaskInfo[];
+  /** The agent's that ended, newest first. */
+  ended(agentId: string): EndedAsyncTask[];
+  /** The panel's Stop: the agent is told, but not woken. */
+  cancel(agentId: string, id: string): Promise<void>;
+  output(agentId: string, id: string, tailChars: number): AsyncTaskOutput;
 }
 
 export class AsyncTaskError extends Error {
@@ -149,6 +167,8 @@ export class AsyncTasks implements CloudShells {
   private pollTimer: NodeJS.Timeout | null = null;
   /** Cloud commands were running when the box stopped: the first check resumes the cloud computer for them. */
   private reattachCloud = false;
+  /** Background work of other kinds (subagents). */
+  private sources: AsyncTaskSource[] = [];
   /** Each cloud task's output as last read, shown while the cloud computer is paused. */
   private cloudOutputs = new Map<string, Pick<AsyncTaskOutput, "text" | "truncated" | "outputBytes">>();
 
@@ -171,10 +191,26 @@ export class AsyncTasks implements CloudShells {
     this.pollTimer = null;
   }
 
+  /** Lists another kind of background work beside the commands. */
+  addSource(source: AsyncTaskSource): void {
+    this.sources.push(source);
+  }
+
+  /** A source's tasks changed: the agent's list and count follow. */
+  refresh(agentId: string): void {
+    this.changed(agentId);
+  }
+
   // ---- what the gateway reads ------------------------------------------------------------
 
   /** The agent's running tasks, oldest first. */
   info(agentId: string): AsyncTaskInfo[] {
+    const commands = this.commandInfo(agentId);
+    if (this.sources.length === 0) return commands;
+    return [...commands, ...this.sources.flatMap((source) => source.running(agentId))].sort((a, b) => a.startedAtMs - b.startedAtMs);
+  }
+
+  private commandInfo(agentId: string): AsyncTaskInfo[] {
     const host = this.deps.localHost();
     return this.runningRecords(agentId).map((record) => {
       const detail =
@@ -203,6 +239,12 @@ export class AsyncTasks implements CloudShells {
 
   /** The agent's tasks that ended (in the last week, as the box keeps them), newest first. */
   ended(agentId: string, limit = 10): EndedAsyncTask[] {
+    const commands = this.endedCommands(agentId, limit);
+    if (this.sources.length === 0) return commands;
+    return [...commands, ...this.sources.flatMap((source) => source.ended(agentId))].sort((a, b) => b.endedAtMs - a.endedAtMs).slice(0, limit);
+  }
+
+  private endedCommands(agentId: string, limit: number): EndedAsyncTask[] {
     return [...this.records.values()]
       .filter((record) => record.agentId === agentId && record.status !== "running")
       .sort((a, b) => (b.endedAtMs ?? 0) - (a.endedAtMs ?? 0))
@@ -235,21 +277,25 @@ export class AsyncTasks implements CloudShells {
   // ---- news from the computers -------------------------------------------------------------
 
   /**
-   * A command's status, from the tool call that started it, a daemon's report or a check here.
-   * Its record only moves forward: once ended it stays as it ended.
+   * A command's status, from a tool call on it, a daemon's report or a check here. Its record only
+   * moves forward: once ended it stays as it ended. `sessionId` is the calling session's; only the
+   * call that started the command (`started`) makes it that session's. An await or a stop from
+   * another session (a subagent's, a thread's) reports to its caller, and the session that owns the
+   * command is still told how it ended.
    */
-  noteShell(computer: "local" | "cloud", status: BackgroundShellStatus, machine: string | null, options: { told?: boolean; stoppedBy?: "agent"; sessionId?: string } = {}): AsyncTaskRecord | null {
+  noteShell(computer: "local" | "cloud", status: BackgroundShellStatus, machine: string | null, options: { told?: boolean; stoppedBy?: "agent"; sessionId?: string; started?: boolean } = {}): AsyncTaskRecord | null {
     const key = `${computer}:${status.id}`;
     let record = this.records.get(key);
     if (record != null && record.agentId !== status.agentId) return null;
     const isNew = record == null;
-    const sessionId = options.sessionId != null && options.sessionId !== MAIN_SESSION ? options.sessionId : undefined;
+    const caller = options.sessionId ?? MAIN_SESSION;
+    const claims = options.started === true && caller !== MAIN_SESSION;
     if (record == null) {
       if (this.deps.store.getAgent(status.agentId) == null) return null;
       record = {
         key,
         agentId: status.agentId,
-        ...(sessionId != null ? { sessionId } : {}),
+        ...(claims ? { sessionId: caller } : {}),
         kind: "shell",
         computer,
         shellId: status.id,
@@ -268,13 +314,15 @@ export class AsyncTasks implements CloudShells {
         notified: false,
       };
       this.records.set(key, record);
-    } else if (sessionId != null && record.sessionId == null && !record.notified) {
+    } else if (claims && record.sessionId == null && !record.notified) {
       // The daemon's report got here before the answer to the tool call that started it.
-      record.sessionId = sessionId;
+      record.sessionId = caller;
     }
+    // What the call learned (a stop it made, the end its await saw) is the owner's news only when the owner made it.
+    const own = (record.sessionId ?? MAIN_SESSION) === caller;
     if (options.stoppedBy != null) {
       record.stoppedBy ??= options.stoppedBy;
-      record.notified = true;
+      if (own) record.notified = true;
     }
     if (record.status === "running") {
       record.pid = status.pid ?? record.pid;
@@ -282,7 +330,7 @@ export class AsyncTasks implements CloudShells {
       if (machine != null) record.machine = machine;
     }
     if (record.status === "running" && status.state !== "running") {
-      this.end(record, statusFor(status.state, record.stoppedBy != null), status.exitCode, status.endedAt ?? Date.now(), status.detail ?? null, status.tail ?? null, options.told === true);
+      this.end(record, statusFor(status.state, record.stoppedBy != null), status.exitCode, status.endedAt ?? Date.now(), status.detail ?? null, status.tail ?? null, options.told === true && own);
     } else {
       this.save();
       if (isNew) this.changed(record.agentId);
@@ -322,10 +370,11 @@ export class AsyncTasks implements CloudShells {
   }
 
   /**
-   * An await_command on the task begins: an end that comes meanwhile is the await's to report.
-   * Call what this returns when the await does, saying whether its result told the agent the end.
+   * An await_command on the task begins, from `sessionId` (the main one without): an end that
+   * comes meanwhile is the await's to report. Call what this returns when the await does, saying
+   * whether its result told the end; that tells the command's owner only when the owner awaited it.
    */
-  awaiting(computer: "local" | "cloud", shellId: number): (told: boolean) => void {
+  awaiting(computer: "local" | "cloud", shellId: number, sessionId: string = MAIN_SESSION): (told: boolean) => void {
     const key = `${computer}:${shellId}`;
     this.waits.set(key, (this.waits.get(key) ?? 0) + 1);
     let released = false;
@@ -337,7 +386,7 @@ export class AsyncTasks implements CloudShells {
       else this.waits.delete(key);
       const record = this.records.get(key);
       if (record == null || record.status === "running") return;
-      if (told && !record.notified) {
+      if (told && (record.sessionId ?? MAIN_SESSION) === sessionId && !record.notified) {
         record.notified = true;
         this.save();
       }
@@ -349,6 +398,8 @@ export class AsyncTasks implements CloudShells {
 
   /** Stops the task (the panel's Stop): the agent is told, but not woken. */
   async cancel(agentId: string, key: string): Promise<void> {
+    const source = this.sourceOf(key);
+    if (source != null) return source.cancel(agentId, key);
     const record = this.own(agentId, key);
     if (record.status !== "running") return;
     if (record.computer === "cloud") {
@@ -370,14 +421,18 @@ export class AsyncTasks implements CloudShells {
 
   /** Stops each of the agent's running tasks as `cancel` does; those that can't be reached are reported, not thrown. */
   async cancelAll(agentId: string): Promise<StopAllAsyncTasksResult> {
-    const running = this.runningRecords(agentId);
-    const outcomes = await Promise.allSettled(running.map((record) => this.cancel(agentId, record.key)));
+    const running = this.info(agentId).map((task) => task.id);
+    const outcomes = await Promise.allSettled(running.map((id) => this.cancel(agentId, id)));
     const result: StopAllAsyncTasksResult = { stopped: [], failed: [] };
     outcomes.forEach((outcome, index) => {
-      if (outcome.status === "fulfilled") result.stopped.push(running[index].key);
-      else result.failed.push({ id: running[index].key, error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason) });
+      if (outcome.status === "fulfilled") result.stopped.push(running[index]);
+      else result.failed.push({ id: running[index], error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason) });
     });
     return result;
+  }
+
+  private sourceOf(key: string): AsyncTaskSource | undefined {
+    return this.sources.find((source) => key.startsWith(source.prefix));
   }
 
   /** A stop that never reached the command: it may still end on its own, and should be told as that. */
@@ -390,6 +445,8 @@ export class AsyncTasks implements CloudShells {
 
   /** The end of the task's output so far. */
   async readOutput(agentId: string, key: string, tailChars: number): Promise<AsyncTaskOutput> {
+    const source = this.sourceOf(key);
+    if (source != null) return source.output(agentId, key, tailChars);
     const record = this.own(agentId, key);
     if (record.computer === "cloud") {
       // Reading would wake a paused cloud computer, so a paused one shows what was read last.
@@ -423,6 +480,34 @@ export class AsyncTasks implements CloudShells {
     this.save();
   }
 
+  /**
+   * One of the agent's sessions was deleted (a task thread, or its room session with a group chat):
+   * the commands it started are stopped (as far as they can be), and nobody is told how they end, so
+   * the agent's chat hears nothing of them. They stay in the Ended list.
+   */
+  forgetSession(agentId: string, sessionId: string): void {
+    for (const record of this.records.values()) {
+      if (record.agentId !== agentId || record.sessionId !== sessionId) continue;
+      record.notified = true;
+      if (record.status !== "running") continue;
+      const before = record.stoppedBy ?? null;
+      record.stoppedBy ??= "user";
+      const stopping =
+        record.computer === "cloud"
+          ? this.stopCloud(agentId, record.shellId, "user")
+          : this.deps.controlLocal({ agentId, shellId: record.shellId, action: "stop" }).then((result) => {
+              if (result.kind !== "ok") throw new AsyncTaskError("failed", "message" in result ? result.message : "The command couldn't be stopped.");
+              if (result.task != null) this.noteShell("local", result.task, record.machine);
+            });
+      void stopping.catch((error) => {
+        // It may still end on its own, and be listed as it ends; still nobody is told.
+        this.unstop(record, before, true);
+        this.deps.log(`couldn't stop background command ${record.shellId} of a deleted thread: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+    this.save();
+  }
+
   // ---- the cloud computer's commands (CloudShells, for cloud-tools.ts) -------------------------------
 
   async startCloud(agentId: string, command: string, cwd: string, sessionId?: string): Promise<BackgroundShellStatus> {
@@ -434,17 +519,17 @@ export class AsyncTasks implements CloudShells {
     const header = logHeader({ pid: CLOUD_PID_PLACEHOLDER, cwd, command, state: "running", startedAt, runningForMs: 0 });
     const { pid } = await cloud.startBackground({ command, cwd, logPath, header });
     const status: BackgroundShellStatus = { id, agentId, command, cwd, pid, logPath, state: "running", exitCode: null, startedAt, endedAt: null, origin: "spawned" };
-    this.noteShell("cloud", status, cloud.status().sandboxId, sessionId != null ? { sessionId } : {});
+    this.noteShell("cloud", status, cloud.status().sandboxId, sessionId != null ? { sessionId, started: true } : {});
     this.schedulePoll();
     return status;
   }
 
-  async awaitCloud(agentId: string, shellId: number, options: { blockUntilMs?: unknown; regex: string | null; signal: AbortSignal }): Promise<AwaitOutcome> {
+  async awaitCloud(agentId: string, shellId: number, options: { blockUntilMs?: unknown; regex: string | null; signal: AbortSignal; sessionId?: string }): Promise<AwaitOutcome> {
     const record = this.ownShell(agentId, "cloud", shellId);
     const pattern = options.regex != null ? compileAwaitRegex(options.regex) : null;
     const started = Date.now();
     const deadline = started + clampAwaitMs(options.blockUntilMs);
-    const release = this.awaiting("cloud", shellId);
+    const release = this.awaiting("cloud", shellId, options.sessionId);
     let told = false;
     try {
       for (;;) {
@@ -464,13 +549,16 @@ export class AsyncTasks implements CloudShells {
     }
   }
 
-  async stopCloud(agentId: string, shellId: number, by: "agent" | "user"): Promise<BackgroundShellStatus> {
+  /** `sessionId`: the session the agent's stop came from; its owner is still told of a stop another session made. */
+  async stopCloud(agentId: string, shellId: number, by: "agent" | "user", sessionId: string = MAIN_SESSION): Promise<BackgroundShellStatus> {
     const record = this.ownShell(agentId, "cloud", shellId);
     if (record.status !== "running") return this.statusOf(record);
     const before = record.stoppedBy ?? null;
     const notified = record.notified;
+    // The agent knows of its own stop when the session that stopped it owns the command.
+    const knows = by === "agent" && (record.sessionId ?? MAIN_SESSION) === sessionId;
     record.stoppedBy ??= by;
-    if (by === "agent") record.notified = true;
+    if (knows) record.notified = true;
     this.save();
     const cloud = this.requireCloud();
     try {
@@ -483,7 +571,7 @@ export class AsyncTasks implements CloudShells {
     const now = Date.now();
     // Its wrapper writes the footer when it gets to; one stopped outright gets one here.
     if (view != null && view.footer == null) await cloud.appendText(record.outputPath, logFooter(null, now - record.startedAtMs, now)).catch(() => undefined);
-    if (record.status === "running") this.end(record, "stopped", view?.footer?.exitCode ?? null, now, by === "user" ? "Stopped by the user." : "Stopped by the agent.", view != null ? lastLines(view.output, 20, 2_000) : null, by === "agent");
+    if (record.status === "running") this.end(record, "stopped", view?.footer?.exitCode ?? null, now, by === "user" ? "Stopped by the user." : "Stopped by the agent.", view != null ? lastLines(view.output, 20, 2_000) : null, knows);
     return this.statusOf(record);
   }
 
@@ -560,9 +648,13 @@ export class AsyncTasks implements CloudShells {
   }
 
   private changed(agentId: string): void {
-    if (this.deps.store.getAgent(agentId) == null) return;
+    const row = this.deps.store.getAgent(agentId);
+    if (row == null) return;
     const tasks = this.info(agentId);
-    if ((this.deps.store.getAgent(agentId)?.asyncTaskCount ?? 0) !== tasks.length) this.deps.patchAgent(agentId, { asyncTaskCount: tasks.length });
+    const subagents = tasks.filter((task) => task.kind === "subagent").length;
+    if ((row.asyncTaskCount ?? 0) !== tasks.length || (row.asyncSubagentCount ?? 0) !== subagents) {
+      this.deps.patchAgent(agentId, { asyncTaskCount: tasks.length, ...(subagents > 0 || row.asyncSubagentCount != null ? { asyncSubagentCount: subagents > 0 ? subagents : undefined } : {}) });
+    }
     this.deps.emit("background-work", { parentAgentId: agentId, tasks });
   }
 

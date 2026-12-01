@@ -238,16 +238,22 @@ export function deliverMessage(
 
 // ---- replies, reactions and votes ------------------------------------------------------------
 
-/** The reply each agent's composer is writing, by agent. */
+/**
+ * The key of a conversation's message box, its draft and the reply it's writing: the agent's id for
+ * its chat, `<agentId>\0<sessionId>` for another session.
+ */
+export const composerSlot = (agentId: string, sessionId: string = MAIN_SESSION) => (sessionId === MAIN_SESSION ? agentId : `${agentId}\u0000${sessionId}`);
+
+/** The reply each conversation's composer is writing, by composer slot. */
 export const replyTargets = new Store<Record<string, ReplyTarget | undefined>>({});
 
-export function startReply(agentId: string, target: ReplyTarget): void {
-  replyTargets.set((targets) => ({ ...targets, [agentId]: target }));
+export function startReply(slot: string, target: ReplyTarget): void {
+  replyTargets.set((targets) => ({ ...targets, [slot]: target }));
 }
 
-export function cancelReply(agentId: string): void {
-  if (replyTargets.get()[agentId] == null) return;
-  replyTargets.set((targets) => ({ ...targets, [agentId]: undefined }));
+export function cancelReply(slot: string): void {
+  if (replyTargets.get()[slot] == null) return;
+  replyTargets.set((targets) => ({ ...targets, [slot]: undefined }));
 }
 
 /** Shows a change to an entry before the box confirms it; its `updated` event replaces the entry, and a failed call puts it back. */

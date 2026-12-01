@@ -1,6 +1,7 @@
 // Tools that run inside the box host itself (no access to the user's
 // computer): the agent's todo list, questions to the user, web fetches,
-// automations, skills, memory, visualizations in the chat and the documents and canvases it writes. Tools that touch the user's machine live in the local-exec daemon.
+// automations, skills, memory, visualizations in the chat, the documents and canvases it writes,
+// and subagents (task, subagents.ts). Tools that touch the user's machine live in the local-exec daemon.
 import type { ToolSpec } from "./models";
 import { canvasAddress, canvasIdFromAddress } from "../shared/canvas";
 import { type AgentTodo, type Automation, type ChoiceOption, MAX_MEMORY_TEXT, type VisualizationMessage } from "../shared/model";
@@ -12,6 +13,7 @@ import { addMemory, editMemory, findMemory, forgetMemory, MemoryError } from "./
 import { createDocument, editDocument, PageError, readCanvas, readDocument, writeCanvas } from "./pages";
 import { buildAutomation } from "./scheduler";
 import { findSkill } from "./skills";
+import { SUBAGENT_TYPES, type SubagentType, type TaskSpec } from "./subagents";
 
 export interface BoxToolContext {
   agentId: string;
@@ -28,6 +30,8 @@ export interface BoxToolContext {
   showVisualization(visual: VisualizationMessage): void;
   /** A document or canvas the agent wrote: its card is posted (or updated in place) and clients hear of the change. */
   pageChanged(record: PageRecord, source: string, change: "created" | "edited"): void;
+  /** Runs a subagent for the call: a foreground one's final reply is the result, a background one's start is. */
+  runSubagent(spec: TaskSpec): Promise<BoxToolResult>;
 }
 
 export interface BoxToolResult {
@@ -497,6 +501,30 @@ export const BOX_TOOLS: Record<string, BoxTool> = {
       } catch (error) {
         return memoryFailure(error);
       }
+    },
+  },
+
+  // Not offered to a subagent (see Harness.toolSpecs): it can't start subagents of its own.
+  task: {
+    spec: tool(
+      "task",
+      "Run a subagent: a helper with a fresh context of its own that works on one self-contained task with your tools and reports back. Use it for work that would fill your context (a search across many files, reading many pages) or that can run alongside yours. It sees nothing of this conversation, so the prompt must say everything it needs. It can't ask the user anything, change your memory or automations, or write documents. Its final reply is this tool's result; with background: true the call returns at once and a message tells you when it ends. At most 3 run at once.",
+      {
+        type: "object",
+        properties: {
+          description: { type: "string", description: "What it does, in 3 to 7 words (shown to the user)." },
+          prompt: { type: "string", description: "The task in full: what to do, what you already know, and what its report should contain." },
+          subagent_type: { type: "string", enum: [...SUBAGENT_TYPES], description: "general (the default) can do what you can, within its limits; explore is read-only: it reads, searches and fetches, and changes nothing." },
+          background: { type: "boolean", description: "Run it while you go on (default false)." },
+        },
+        required: ["description", "prompt"],
+      },
+    ),
+    summary: (args) => `${args.background === true ? "Started a subagent in the background" : "Ran a subagent"}: ${String(args.description ?? "").replace(/\s+/g, " ").slice(0, 120)}`,
+    async run(args, context) {
+      const type = args.subagent_type ?? "general";
+      if (!SUBAGENT_TYPES.includes(type)) return { output: `subagent_type is ${SUBAGENT_TYPES.join(" or ")}.`, isError: true };
+      return context.runSubagent({ description: String(args.description ?? ""), prompt: String(args.prompt ?? ""), subagentType: type as SubagentType, background: args.background === true });
     },
   },
 };

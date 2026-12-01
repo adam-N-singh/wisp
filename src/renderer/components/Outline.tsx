@@ -2,14 +2,17 @@
 // the parts the chat folds away included: the model's thinking, and each tool call with a status
 // icon (a spinner while it runs, x-circle when it failed, a wrench when done).
 // A tool call opens to its arguments and output, which the box sends only then (getToolCallDetail).
-// There is a tab per conversation: Main for now, as there are no subagents.
+// There is a tab per conversation: Main, then one per subagent the agent ran (its `task` tool's,
+// or Claude Code's own), titled with the subagent's title, in the order they started. A subagent's
+// conversation is read by its id (readOutline).
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type AgentSummary, type ConversationOutlineItem, isAgentWorking, type LocalToolPermissionAsk, type SendMessage, type ToolCallDetail } from "../../shared/model";
+import { type AgentSummary, type ConversationOutlineItem, isAgentWorking, type LocalToolPermissionAsk, type SendMessage, type SubagentInfo, type ToolCallDetail } from "../../shared/model";
 import { desktop, gateway } from "../bridge";
 import { closeDialog } from "../store/app";
 import { outlines, watchOutline } from "../store/outline";
 import { allAgents, roster } from "../store/roster";
 import { useStore } from "../store/store";
+import { loadSubagents, subagents } from "../store/subagents";
 import { Avatar } from "./Avatar";
 import { Icon } from "./icons";
 import { Markdown } from "./Markdown";
@@ -32,25 +35,42 @@ const PERMISSION_STATUS: Record<LocalToolPermissionAsk["status"], string> = {
   expired: "Expired",
 };
 
-export function Outline({ agentId }: { agentId: string }) {
+const SUBAGENT_STATUS: Record<SubagentInfo["status"], string> = { running: "Running", done: "Done", error: "Failed", aborted: "Stopped" };
+
+/** What a subagent's tab says of it: its type, where it started and how it's doing. */
+function subagentLine(subagent: SubagentInfo): string {
+  const where = subagent.parentSessionId === "" ? "" : subagent.parentSessionId.startsWith("group:") ? " · from a group chat" : " · from a thread";
+  const engine = subagent.engine === "claude-code" ? "Claude Code subagent" : "Subagent";
+  return `${engine} (${subagent.subagentType})${subagent.background ? " · in the background" : ""}${where} · ${SUBAGENT_STATUS[subagent.status]}`;
+}
+
+export function Outline({ agentId, conversationId }: { agentId: string; conversationId?: string }) {
   const agent = useStore(roster, (state) => allAgents(state).find((candidate) => candidate.id === agentId));
   const loaded = useStore(roster, (state) => state.loaded);
   // The agent was deleted meanwhile.
   useEffect(() => {
     if (loaded && agent == null) closeDialog();
   }, [loaded, agent]);
-  return agent != null ? <OutlinePanel agent={agent} /> : null;
+  return agent != null ? <OutlinePanel agent={agent} initialTab={conversationId ?? agent.id} /> : null;
 }
 
-function OutlinePanel({ agent }: { agent: AgentSummary }) {
+function OutlinePanel({ agent, initialTab }: { agent: AgentSummary; initialTab: string }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
-  // A subagent's conversation would be a tab of its own, named by its id.
-  const tabs = [{ id: agent.id, title: "Main" }];
-  const [tabId, setTabId] = useState(agent.id);
+  // Each subagent's conversation is a tab of its own: keyed and read by the subagent's id, titled with its title.
+  const listed = useStore(subagents, (all) => all[agent.id]);
+  const tabs: Array<{ id: string; title: string; subagent?: SubagentInfo }> = [{ id: agent.id, title: "Main" }, ...(listed ?? []).map((subagent) => ({ id: subagent.subagentId, title: subagent.title, subagent }))];
+  const [chosen, setTabId] = useState(initialTab);
+  // A subagent deleted meanwhile (its conversation went with its parent's) leaves its tab for Main; the one it opened on waits for the list.
+  const tabId = tabs.some((tab) => tab.id === chosen) || (listed == null && chosen === initialTab) ? chosen : agent.id;
+  const current = tabs.find((tab) => tab.id === tabId);
   const state = useStore(outlines, (all) => all[tabId]);
   const items = state?.items ?? [];
+
+  useEffect(() => {
+    void loadSubagents(agent.id);
+  }, [agent.id]);
   /** Follows new items while scrolled to the end, as the chat does. */
   const atEnd = useRef(true);
 
@@ -96,11 +116,21 @@ function OutlinePanel({ agent }: { agent: AgentSummary }) {
       </header>
       <div className="outline__tabs" role="tablist" aria-label="Conversations">
         {tabs.map((tab) => (
-          <button key={tab.id} type="button" role="tab" aria-selected={tab.id === tabId} className={`tab${tab.id === tabId ? " tab--active" : ""}`} onClick={() => setTabId(tab.id)}>
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={tab.id === tabId}
+            className={`tab${tab.id === tabId ? " tab--active" : ""}${tab.subagent != null ? " outline__tab--subagent" : ""}`}
+            title={tab.subagent != null ? subagentLine(tab.subagent) : undefined}
+            onClick={() => setTabId(tab.id)}
+          >
+            {tab.subagent?.status === "running" ? <span className="outline-tool__spinner" aria-hidden="true" /> : null}
             {tab.title}
           </button>
         ))}
       </div>
+      {current?.subagent != null ? <p className="outline__meta">{subagentLine(current.subagent)}</p> : null}
       <div
         ref={body}
         className="outline__body"
@@ -121,7 +151,7 @@ function OutlinePanel({ agent }: { agent: AgentSummary }) {
             <ol className="outline__items">
               {items.map((item) => (
                 <li key={item.id} className={`outline-item outline-item--${item.kind}`}>
-                  <OutlineRow conversationId={tabId} agent={agent} item={item} />
+                  <OutlineRow conversationId={tabId} agent={agent} subagent={current?.subagent} item={item} />
                 </li>
               ))}
             </ol>
@@ -132,12 +162,13 @@ function OutlinePanel({ agent }: { agent: AgentSummary }) {
   );
 }
 
-function OutlineRow({ conversationId, agent, item }: { conversationId: string; agent: AgentSummary; item: ConversationOutlineItem }) {
+/** In a subagent's tab, its task comes from the agent and its replies are the subagent's. */
+function OutlineRow({ conversationId, agent, subagent, item }: { conversationId: string; agent: AgentSummary; subagent?: SubagentInfo; item: ConversationOutlineItem }) {
   switch (item.kind) {
     case "user":
       return (
         <>
-          <RowHead icon={<Icon name="message" size={14} />} label="You" timestampMs={item.timestampMs} />
+          <RowHead icon={<Icon name="message" size={14} />} label={subagent != null ? (item.hidden === true ? "From the app" : `Task from ${agent.name}`) : "You"} timestampMs={item.timestampMs} />
           <LongText text={item.text} plain />
         </>
       );
@@ -146,7 +177,7 @@ function OutlineRow({ conversationId, agent, item }: { conversationId: string; a
     case "assistant-text":
       return (
         <>
-          <RowHead icon={<Avatar shape={agent.avatarShape} color={agent.avatarColor} size={16} />} label={agent.name} />
+          <RowHead icon={<Avatar shape={agent.avatarShape} color={agent.avatarColor} size={16} />} label={subagent != null ? `${agent.name}’s subagent` : agent.name} />
           <LongText text={item.text} />
         </>
       );
@@ -232,7 +263,7 @@ function CardRow({ agent, message, timestampMs }: { agent: AgentSummary; message
     const ask = message.ask;
     return (
       <>
-        <RowHead icon={<Icon name="shield" size={14} />} label={ask.title ?? ACTION_LABEL[ask.action]} timestampMs={timestampMs}>
+        <RowHead icon={<Icon name="shield" size={14} />} label={`${ask.subagent != null ? `${ask.subagent.title}: ` : ""}${ask.title ?? ACTION_LABEL[ask.action]}`} timestampMs={timestampMs}>
           <span className={`outline-item__status outline-item__status--${ask.status}`}>{PERMISSION_STATUS[ask.status]}</span>
         </RowHead>
         <div className="outline-item__body">

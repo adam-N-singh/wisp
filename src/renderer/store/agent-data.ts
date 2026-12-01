@@ -2,10 +2,11 @@
 // MCP server list, the Connect Apps catalog and the plugin marketplaces, each fetched on demand
 // and kept live from events.
 import type { MarketplaceView } from "../../shared/marketplace";
-import type { AgentMemory, AgentTodo, Automation, McpCatalogEntry, McpServerSummary, McpState, OrderedStamp, Skill } from "../../shared/model";
+import { type AgentMemory, type AgentTodo, type Automation, MAIN_SESSION, type McpCatalogEntry, type McpServerSummary, type McpState, type OrderedStamp, type Skill } from "../../shared/model";
 import { gateway, main } from "../bridge";
 import { Store } from "./store";
 
+/** By `todosKey`: an agent's chat's list, and its threads'. */
 export const todos = new Store<Record<string, AgentTodo[]>>({});
 export const automations = new Store<Record<string, Automation[]>>({});
 export const skills = new Store<Record<string, Skill[]>>({});
@@ -57,10 +58,13 @@ export function setMarketplaces(list: MarketplaceView[]): void {
   marketplaces.set({ list, status: "ready" });
 }
 
-export async function loadTodos(agentId: string): Promise<void> {
+/** Where `todos` keeps a session's list: by agent for its chat, `<agentId>\0<sessionId>` for one of its threads. */
+export const todosKey = (agentId: string, sessionId: string = MAIN_SESSION) => (sessionId === MAIN_SESSION ? agentId : `${agentId}\u0000${sessionId}`);
+
+export async function loadTodos(agentId: string, sessionId: string = MAIN_SESSION): Promise<void> {
   try {
-    const list = await gateway.readAgentTodos({ id: agentId });
-    todos.set((state) => ({ ...state, [agentId]: list }));
+    const list = await gateway.readAgentTodos({ id: agentId, ...(sessionId !== MAIN_SESSION ? { sessionId } : {}) });
+    todos.set((state) => ({ ...state, [todosKey(agentId, sessionId)]: list }));
   } catch {
     // offline; events will fill it in
   }
@@ -136,9 +140,9 @@ export function startAgentData(): void {
   if (started) return;
   started = true;
   gateway.subscribe({
-    // The agent's main session's; another session's todos are its own.
+    // The agent's chat's, and its threads' (a group chat member's are its room's own business).
     todos: ({ agentId, sessionId, todos: list }) => {
-      if (sessionId == null || sessionId === "") todos.set((state) => ({ ...state, [agentId]: list }));
+      if (sessionId == null || sessionId === MAIN_SESSION || sessionId.startsWith("task:")) todos.set((state) => ({ ...state, [todosKey(agentId, sessionId)]: list }));
     },
     automations: ({ agentId, automations: list }) => setAutomations(agentId, list),
     skills: ({ agentId, skills }) => setSkills(agentId, skills),

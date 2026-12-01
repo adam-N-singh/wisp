@@ -343,8 +343,14 @@ test("the gateway carries sessionId to a session's transcript, its cards and its
   };
   const { agent: created } = await api<{ agent: AgentSummary }>("addAgent", { name: "Gatekeeper", description: "" });
   const id = created.id;
+  const settle = async () => {
+    for (let tries = 0; tries < 200 && (await api<AgentSummary[]>("rosterAgents", {})).find((row) => row.id === id)!.isRunning; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+  await api("deliverMessage", { agentId: id, prompt: "hello", clientNonce: "m1" });
+  await settle();
+  const hello = (await api<{ entries: any[] }>("readTranscriptEnd", { id, limit: 50 })).entries.find((entry) => entry.kind === "message" && entry.role === "assistant");
   // A thread's session, which (unlike a group chat member's) takes messages from the gateway.
-  const SESSION = "task:t1";
+  const SESSION = (await api<{ sessionId: string }>("makeThreadFromMessage", { agentId: id, entryId: hello.id })).sessionId;
   await api("deliverMessage", { agentId: id, prompt: "ask in the thread", sessionId: SESSION, clientNonce: "s1" });
   const tail = () => api<{ entries: any[]; ordered: { replicaKey: string } }>("readTranscriptEnd", { id, limit: 50, sessionId: SESSION });
   let page = await tail();
@@ -355,10 +361,10 @@ test("the gateway carries sessionId to a session's transcript, its cards and its
   assert.equal(page.ordered.replicaKey, `transcript:${id}\u0000${SESSION}`);
   const card = page.entries.find((entry) => entry.kind === "send-message");
   assert.ok(card != null);
-  assert.equal((await api("readTranscriptEnd", { id, limit: 50 })).entries.length, 0, "the main session is empty");
+  assert.ok(!(await api<{ entries: any[] }>("readTranscriptEnd", { id, limit: 50 })).entries.some((entry) => entry.kind === "send-message"), "the card is the thread's alone");
   assert.deepEqual(await api("answerCard", { agentId: id, entryId: card.id, value: "Yes" }), { accepted: false });
   assert.deepEqual(await api("answerCard", { agentId: id, entryId: card.id, value: "Yes", sessionId: SESSION }), { accepted: true });
-  for (let tries = 0; tries < 200 && (await api<AgentSummary[]>("rosterAgents", {})).find((row) => row.id === id)!.isRunning; tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
 
   const reply = (await tail()).entries.findLast((entry) => entry.kind === "message" && entry.role === "assistant");
   // A reaction or vote with the session's id lands on that session's entry; without it, the main session has no such entry.

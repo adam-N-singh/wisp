@@ -120,7 +120,7 @@ export function onShortcutKeyDown(event: KeyboardEvent): void {
   if (!isModKey(event)) return;
   // AltGr reaches us as Ctrl+Alt on Windows: let it type its character.
   if (!IS_MAC && event.altKey && event.getModifierState("AltGraph") && event.key.length === 1 && !/^[a-z0-9]$/i.test(event.key)) return;
-  const { agentId, view } = app.get();
+  const { agentId, taskId, view } = app.get();
   const plain = !event.shiftKey && !event.altKey;
   const handled = (run: () => void) => {
     event.preventDefault();
@@ -132,7 +132,8 @@ export function onShortcutKeyDown(event: KeyboardEvent): void {
   } else if (plain && key === "k") handled(() => openPalette("jump"));
   else if (event.shiftKey && !event.altKey && key === "f") handled(() => openPalette("search"));
   else if (plain && key === "f") {
-    if (view === "chat" && agentId != null) handled(() => openFind(agentId));
+    // It searches the agent's chat, not a thread open in its place.
+    if (view === "chat" && agentId != null && taskId == null) handled(() => openFind(agentId));
   } else if (plain && key === "n") handled(() => openDialog({ kind: "new-agent" }));
   else if (event.shiftKey && !event.altKey && key === "n") handled(() => openDialog({ kind: "new-group" }));
   else if (!event.altKey && (event.key === "," || event.code === "Comma")) {

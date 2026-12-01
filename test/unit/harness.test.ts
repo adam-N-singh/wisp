@@ -5,11 +5,13 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import type { ClaudeCodeEngine, EngineHost } from "../../src/box/claude-code";
 import type { CloudComputer } from "../../src/box/cloud-computer";
 import { CLOUD_TOOLS, cloudToolSpecs, resolveCloudPath } from "../../src/box/cloud-tools";
-import { Harness, publicEntry } from "../../src/box/harness";
+import { forkedEntries, Harness, publicEntry } from "../../src/box/harness";
 import { McpManager } from "../../src/box/mcp";
 import { BoxStore } from "../../src/box/store";
+import { type ScriptedReply, startScriptedModel } from "./scripted-model";
 import type { BoxModelConfig } from "../../src/shared/edges";
 import type { AgentSummary, MessageEntry, SendMessageEntry, TranscriptEntry, TranscriptEvent } from "../../src/shared/model";
 
@@ -29,7 +31,7 @@ function agent(id: string): AgentSummary {
   };
 }
 
-function setup(models: BoxModelConfig = MOCK_MODELS) {
+function setup(models: BoxModelConfig = MOCK_MODELS, claudeCode: ClaudeCodeEngine | null = null) {
   const dir = mkdtempSync(join(tmpdir(), "wisp-test-"));
   dirs.push(dir);
   const store = new BoxStore(dir);
@@ -44,7 +46,7 @@ function setup(models: BoxModelConfig = MOCK_MODELS) {
     localTools: () => [],
     callLocalTool: async () => ({ kind: "error", message: "no local tools" }),
     mcp: new McpManager(() => undefined, () => undefined),
-    claudeCode: null,
+    claudeCode,
     cloud: null,
     cloudConfig: () => null,
     emit: (channel, payload) => events.push({ channel, payload }),
@@ -297,4 +299,210 @@ test("a turn Anthropic's search loop paused is sent back as it was and continued
     else process.env.ANTHROPIC_BASE_URL = previous;
     server.close();
   }
+});
+
+// A model step's reply is written only once its first output arrives. Whatever comes in before
+// that (a hidden message, a prompt typed mid-run) arrived after the request went out, so it sorts
+// after the step's reply and tool calls, and the next request ends on it, not on the agent's own reply.
+async function arrivingMidStep(arrive: (harness: Harness) => void, reply: ScriptedReply) {
+  const model = await startScriptedModel((request) => (request.lastUser.includes("start") ? { delayMs: 300, ...reply } : { text: "Got it." }));
+  const { dir, store, harness } = setup(model.models);
+  try {
+    harness.submitPrompt("a1", { prompt: "start", attachmentPaths: [], attachmentNames: [], clientNonce: "n1", source: "user" });
+    await until(() => model.requests.length === 1);
+    assert.equal(store.entries("a1").filter((e) => e.kind === "message" && e.role === "assistant").length, 0, "the step's reply isn't written yet");
+    arrive(harness);
+    await until(() => !store.getAgent("a1")!.isRunning);
+    return { dir, store, requests: model.requests };
+  } finally {
+    await model.close();
+  }
+}
+
+const rows = (entries: TranscriptEntry[]) => entries.filter((e) => e.kind === "message" || e.kind === "tool-call").map((e) => (e.kind === "message" ? `${e.role}:${e.content}` : `tool:${e.name}`));
+const seqsAscend = (entries: TranscriptEntry[]) => entries.every((e, index) => index === 0 || entries[index - 1].seq < e.seq);
+
+test("a hidden message that arrives before a step's reply has text sorts after the reply, and the next request ends on it", async () => {
+  const { dir, store, requests } = await arrivingMidStep((harness) => harness.notifyQuietly("a1", "[Background command 7 finished]", true), { text: "Working on it." });
+  assert.deepEqual(rows(store.entries("a1")), ["user:start", "assistant:Working on it.", "user:[Background command 7 finished]", "assistant:Got it."]);
+  assert.ok(seqsAscend(store.entries("a1")));
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].messages[requests[1].messages.length - 1].role, "user");
+  assert.match(requests[1].lastUser, /\[Background command 7 finished\]$/);
+  // The reply was saved after the note, so the log holds them out of order: a reload sorts them back.
+  const reloaded = new BoxStore(dir);
+  assert.deepEqual(rows(reloaded.entries("a1")), rows(store.entries("a1")));
+  assert.ok(seqsAscend(reloaded.entries("a1")));
+  assert.equal(reloaded.nextSeq("a1"), Math.max(...store.entries("a1").map((e) => e.seq)) + 1);
+});
+
+test("a prompt sent before a step's reply has text sorts after the reply, and the next request ends on it", async () => {
+  const { store, requests } = await arrivingMidStep(
+    (harness) => harness.submitPrompt("a1", { prompt: "and one more thing", attachmentPaths: [], attachmentNames: [], clientNonce: "n2", source: "user" }),
+    { text: "Working on it." },
+  );
+  assert.deepEqual(rows(store.entries("a1")), ["user:start", "assistant:Working on it.", "user:and one more thing", "assistant:Got it."]);
+  assert.ok(seqsAscend(store.entries("a1")));
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].lastUser, /and one more thing$/);
+});
+
+test("a hidden message that arrives during a step that only calls tools sorts after its calls, and the next request ends on it", async () => {
+  const { store, requests } = await arrivingMidStep((harness) => harness.notifyQuietly("a1", "[Background command 7 finished]", true), {
+    toolCalls: [{ id: "call_todo", name: "todo_write", args: { todos: [{ id: "1", content: "One", status: "in_progress" }] } }],
+  });
+  assert.deepEqual(rows(store.entries("a1")), ["user:start", "tool:todo_write", "user:[Background command 7 finished]", "assistant:Got it."]);
+  assert.ok(seqsAscend(store.entries("a1")));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(
+    requests[1].messages.slice(1).map((message) => message.role),
+    ["user", "assistant", "tool", "user"],
+  );
+  assert.match(requests[1].lastUser, /\[Background command 7 finished\]$/);
+});
+
+type ResponsesReply = { delayMs?: number; refuseSearch?: boolean; text?: string; calls?: Array<{ id: string; name: string; args: unknown }> };
+
+/**
+ * A fake OpenAI Responses endpoint. Like the real one, a reply ends with its output items, which the
+ * adapter replays: a step that only calls tools gets its reply entry (empty, with the replay) only then.
+ */
+async function startResponses(script: (n: number) => ResponsesReply, model: string, webSearch = false) {
+  const bodies: any[] = [];
+  const server = createServer((request, response) => {
+    let raw = "";
+    request.on("data", (chunk) => (raw += chunk));
+    request.on("end", async () => {
+      bodies.push(JSON.parse(raw));
+      const reply = script(bodies.length);
+      if (reply.refuseSearch === true) {
+        response.writeHead(400, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: { message: "web_search isn't available for this model", param: "tools" } }));
+        return;
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.flushHeaders();
+      if (reply.delayMs != null) await new Promise((resolve) => setTimeout(resolve, reply.delayMs));
+      const items = [
+        ...(reply.text != null ? [{ type: "message", role: "assistant", content: [{ type: "output_text", text: reply.text }] }] : []),
+        ...(reply.calls ?? []).map((call) => ({ type: "function_call", call_id: call.id, name: call.name, arguments: JSON.stringify(call.args) })),
+      ];
+      const events = [
+        ...(reply.text != null ? [{ type: "response.output_text.delta", delta: reply.text }] : []),
+        ...items.map((item, index) => ({ type: "response.output_item.done", output_index: index, item })),
+        { type: "response.completed", response: { output: items, usage: { input_tokens: 1, output_tokens: 1 } } },
+      ];
+      response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const models: BoxModelConfig = {
+    ...MOCK_MODELS,
+    defaultModel: { provider: "openai", model },
+    openai: { baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, auth: "api-key", apiKey: "sk-test" },
+    webSearch,
+  };
+  const close = () =>
+    new Promise<void>((resolve) => {
+      server.closeAllConnections();
+      server.close(() => resolve());
+    });
+  return { bodies, models, close };
+}
+
+/** A Responses request's input, one word an item: a message's role, else its type. */
+const inputKinds = (body: any): string[] => body.input.map((item: any) => (item.type == null || item.type === "message" ? item.role : item.type));
+const prompt = (text: string, clientNonce: string) => ({ prompt: text, attachmentPaths: [], attachmentNames: [], clientNonce, source: "user" as const });
+
+test("a step that only calls tools, on a model that replays its output: a prompt sent before it ends sorts after the whole step, the next request has the call's output before it, and a thread from it inherits the step whole", async () => {
+  const model = await startResponses((n) => (n === 1 ? { delayMs: 300, calls: [{ id: "call_1", name: "todo_write", args: { todos: [{ id: "1", content: "One", status: "in_progress" }] } }] } : { text: "Got it." }), "gpt-4.1");
+  const { store, harness } = setup(model.models);
+  try {
+    harness.submitPrompt("a1", prompt("start", "n1"));
+    await until(() => model.bodies.length === 1);
+    harness.submitPrompt("a1", prompt("and one more thing", "n2"));
+    await until(() => !store.getAgent("a1")!.isRunning && model.bodies.length === 2);
+    const entries = store.entries("a1");
+    assert.deepEqual(rows(entries), ["user:start", "assistant:", "tool:todo_write", "user:and one more thing", "assistant:Got it."], "the step's reply (its replay) and its call together");
+    assert.ok(seqsAscend(entries));
+    assert.deepEqual(inputKinds(model.bodies[1]).slice(-3), ["function_call", "function_call_output", "user"]);
+
+    // A thread from the prompt inherits the step with its call's output.
+    const root = entries.find((e) => e.kind === "message" && e.content === "and one more thing")!;
+    const forked = forkedEntries(entries, root);
+    assert.ok(Array.isArray(forked));
+    assert.deepEqual(rows(forked), ["user:start", "assistant:", "tool:todo_write", "user:and one more thing"]);
+    for (const entry of forked) store.upsertEntry("a1", entry, false, "task:fork-1");
+    assert.deepEqual(
+      harness.buildConversation("a1", "task:fork-1").map((item) => item.kind),
+      ["user", "assistant", "tool-results", "user"],
+    );
+  } finally {
+    await model.close();
+  }
+});
+
+test("a thread inherits a model step whole or not at all, however its entries sort", () => {
+  const { store, harness } = setup();
+  const user = (id: string, seq: number, turn: number, content: string): TranscriptEntry => ({ kind: "message", role: "user", id, seq, turn, step: 0, timestampMs: seq, content, isStreaming: false });
+  const reply = (content: string): TranscriptEntry => ({ kind: "message", role: "assistant", id: "t1s1", seq: 2, turn: 1, step: 1, timestampMs: 2, content, isStreaming: false });
+  const call: TranscriptEntry = { kind: "tool-call", id: "t1s2", seq: 4, turn: 1, step: 1, timestampMs: 4, name: "read_file", status: "done", detail: { callId: "call_1", args: { path: "a.txt" }, output: "hello", error: null, image: null, startedAt: 4, finishedAt: 5 } };
+  // A step split by a prompt that came in while it ran (a Claude Code turn can be, after its first entry).
+  for (const entry of [user("t1s0", 1, 1, "read a.txt"), reply("Reading."), user("t2s0", 3, 2, "and b.txt"), call]) store.upsertEntry("a1", entry, false);
+  const root = store.entry("a1", "t2s0")!;
+  const forked = forkedEntries(store.entries("a1"), root) as TranscriptEntry[];
+  assert.deepEqual(rows(forked), ["user:read a.txt", "assistant:Reading.", "user:and b.txt", "tool:read_file"], "as they sort, the step's call with it");
+  for (const entry of forked) store.upsertEntry("a1", entry, false, "task:fork-2");
+  assert.deepEqual(
+    harness.buildConversation("a1", "task:fork-2").map((item) => item.kind),
+    ["user", "assistant", "tool-results", "user"],
+    "read with its output, before the prompt",
+  );
+  // Too long to read with the prompt: the step goes, its call too.
+  store.upsertEntry("a1", reply("x".repeat(500_000)), false);
+  assert.deepEqual(rows(forkedEntries(store.entries("a1"), root) as TranscriptEntry[]), ["user:and b.txt"]);
+});
+
+test("a provider notice before a step's first output doesn't let a prompt sent meanwhile sort before the step's reply", async () => {
+  // OpenAI refuses web search for the model: the adapter says so in a notice and asks again without it.
+  const model = await startResponses((n) => (n === 1 ? { refuseSearch: true } : n === 2 ? { delayMs: 300, text: "Working on it." } : { text: "Got it." }), "gpt-notice-test", true);
+  const { store, harness } = setup(model.models);
+  try {
+    harness.submitPrompt("a1", prompt("start", "n1"));
+    await until(() => store.entries("a1").some((e) => e.kind === "notice"));
+    harness.submitPrompt("a1", prompt("and one more thing", "n2"));
+    await until(() => !store.getAgent("a1")!.isRunning && model.bodies.length === 3);
+    const entries = store.entries("a1");
+    assert.deepEqual(
+      entries.map((e) => (e.kind === "notice" ? "notice" : e.kind === "message" ? `${e.role}:${e.content}` : e.kind)),
+      ["user:start", "notice", "assistant:Working on it.", "user:and one more thing", "assistant:Got it."],
+    );
+    assert.ok(seqsAscend(entries));
+    assert.equal(inputKinds(model.bodies[2]).at(-1), "user");
+  } finally {
+    await model.close();
+  }
+});
+
+test("a prompt sent before a Claude Code turn's first output sorts after its reply", async () => {
+  const turns: string[] = [];
+  const engine = {
+    runTurn: async (host: EngineHost, _model: unknown, input: { prompt: string }) => {
+      turns.push(input.prompt);
+      if (turns.length === 1) await new Promise((resolve) => setTimeout(resolve, 300));
+      const reply = host.beginReply(host.newStep());
+      reply.content = turns.length === 1 ? "Working on it." : "Got it.";
+      reply.isStreaming = false;
+      host.commit(reply);
+      return { sessionId: "cc-1", failed: null, text: reply.content };
+    },
+  } as unknown as ClaudeCodeEngine;
+  const { store, harness } = setup({ ...MOCK_MODELS, defaultModel: { provider: "claude-code", model: "default" }, claudeCode: { executable: "claude" } }, engine);
+  harness.submitPrompt("a1", prompt("start", "n1"));
+  await until(() => turns.length === 1);
+  harness.submitPrompt("a1", prompt("and one more thing", "n2"));
+  await until(() => !store.getAgent("a1")!.isRunning && turns.length === 2);
+  assert.deepEqual(rows(store.entries("a1")), ["user:start", "assistant:Working on it.", "user:and one more thing", "assistant:Got it."]);
+  assert.ok(seqsAscend(store.entries("a1")));
+  assert.match(turns[1], /and one more thing$/);
 });

@@ -11,8 +11,10 @@
 // placeholder's place, and Esc cancels. When a connected provider can
 // transcribe, "+" offers Attach files and Record a voice memo, which sends the
 // recording with its transcript.
+// It writes to the agent's chat, or with `sessionId` to one of its threads, each
+// with its own draft and reply (store/transcripts.ts' composer slot).
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type AgentSummary, CHATGPT_USAGE_URL, isSessionRunning, type Skill, usesChatGptPlan } from "../../shared/model";
+import { type AgentSummary, CHATGPT_USAGE_URL, isSessionRunning, MAIN_SESSION, type Skill, usesChatGptPlan } from "../../shared/model";
 import type { StagedAttachment } from "../../shared/edges";
 import { desktop, gateway, main } from "../bridge";
 import { isModKey, MOD_LABEL, shortcutKey } from "../shortcuts";
@@ -21,7 +23,7 @@ import { loadSkills, skills } from "../store/agent-data";
 import { effectiveModel, modelLabel, modelSettings } from "../store/models";
 import { allAgents, roster } from "../store/roster";
 import { useStore } from "../store/store";
-import { cancelReply, replyTargets, deliverMessage } from "../store/transcripts";
+import { cancelReply, composerSlot, replyTargets, deliverMessage } from "../store/transcripts";
 import { loadVoiceCapabilities, type RecordedAudio, type Recording, stageRecording, startRecording, transcribeRecording, useVoiceCapabilities } from "../store/voice";
 import { AgentAvatar } from "./AgentAvatar";
 import { Icon } from "./icons";
@@ -72,8 +74,11 @@ function mentionMatches(members: AgentSummary[], query: string): MentionOption[]
     .slice(0, MENU_ROWS);
 }
 
-export function Composer({ agent }: { agent: AgentSummary }) {
-  const [text, setText] = useState(() => drafts.get(agent.id) ?? "");
+/** `awaitingQuestion`: a thread's question waits for an answer (the chat's is on the agent's row). */
+export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: { agent: AgentSummary; sessionId?: string; awaitingQuestion?: boolean }) {
+  const inChat = sessionId === MAIN_SESSION;
+  const slot = composerSlot(agent.id, sessionId);
+  const [text, setText] = useState(() => drafts.get(slot) ?? "");
   const [attachments, setAttachments] = useState<StagedAttachment[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -83,7 +88,7 @@ export function Composer({ agent }: { agent: AgentSummary }) {
   const model = effectiveModel(agent, settings);
   const onPlan = usesChatGptPlan(model, settings);
   const agentSkills = useStore(skills, (state) => state[agent.id]);
-  const reply = useStore(replyTargets, (state) => state[agent.id]);
+  const reply = useStore(replyTargets, (state) => state[slot]);
   const [menuIndex, setMenuIndex] = useState(0);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -114,13 +119,13 @@ export function Composer({ agent }: { agent: AgentSummary }) {
   };
 
   useEffect(() => {
-    setText(drafts.get(agent.id) ?? "");
+    setText(drafts.get(slot) ?? "");
     setAttachments([]);
     setError(null);
     setMenuDismissed(false);
     input.current?.focus();
     void loadSkills(agent.id);
-  }, [agent.id]);
+  }, [slot]);
 
   useEffect(() => {
     const element = input.current;
@@ -160,13 +165,13 @@ export function Composer({ agent }: { agent: AgentSummary }) {
       agent.id,
       prompt,
       attachments.map((attachment) => ({ path: attachment.path, name: attachment.name })),
-      { reply },
+      { reply, sessionId },
     );
     setText("");
-    drafts.delete(agent.id);
+    drafts.delete(slot);
     setAttachments([]);
     setMenuDismissed(false);
-    cancelReply(agent.id);
+    cancelReply(slot);
   };
 
   const removeAttachment = (attachment: StagedAttachment) => {
@@ -177,7 +182,7 @@ export function Composer({ agent }: { agent: AgentSummary }) {
   const edit = (value: string, at = value.length) => {
     setText(value);
     setCaret(at);
-    drafts.set(agent.id, value);
+    drafts.set(slot, value);
     setMenuIndex(0);
     if (!value.startsWith("/") && !(agent.isGroup && MENTION_AT_CARET.test(value.slice(0, at)))) setMenuDismissed(false);
   };
@@ -274,7 +279,7 @@ export function Composer({ agent }: { agent: AgentSummary }) {
       if (session !== voiceSession.current) return void main.dropStagedUpload({ path: file.path }).catch(() => undefined);
       if (transcription.text.length === 0) return setVoice({ kind: "memo-failed", audio, staged: file, error: "No speech was heard in the memo." });
       // A memo recorded while replying goes out as that reply, like a typed message.
-      const replying = replyTargets.get()[agent.id];
+      const replying = replyTargets.get()[slot];
       deliverMessage(agent.id, transcription.text, [{ path: file.path, name: file.name }], {
         // The length the recorder's timer showed, which the bubble repeats.
         voiceMemo: {
@@ -283,8 +288,9 @@ export function Composer({ agent }: { agent: AgentSummary }) {
           ...(transcription.words != null ? { words: transcription.words } : {}),
         },
         reply: replying,
+        sessionId,
       });
-      if (replying != null) cancelReply(agent.id);
+      if (replying != null) cancelReply(slot);
       setVoice({ kind: "idle" });
     } catch (cause) {
       if (session !== voiceSession.current) {
@@ -369,12 +375,12 @@ export function Composer({ agent }: { agent: AgentSummary }) {
   }, []);
 
   // Switching agents (or leaving) drops a recording in progress.
-  useEffect(() => () => voiceActions.current.cancelVoice(), [agent.id]);
+  useEffect(() => () => voiceActions.current.cancelVoice(), [slot]);
 
   const dictating = (voice.kind === "starting" || voice.kind === "listening") && voice.purpose === "dictation";
   const memoActive = voice.kind === "memo-failed" || (voice.kind !== "idle" && voice.purpose === "memo");
   const canRecordMemo = capabilities?.transcription != null;
-  const placeholder = agent.isGroup ? "Message group" : agent.awaitingUserResponse?.reason === "question" ? "Answer the question…" : `Message ${agent.name}`;
+  const placeholder = agent.isGroup ? "Message group" : (inChat ? agent.awaitingUserResponse?.reason === "question" : awaitingQuestion === true) ? "Answer the question…" : inChat ? `Message ${agent.name}` : "Reply in thread";
   const shownPlaceholder = dictating ? "Listening…" : voice.kind === "transcribing" && voice.purpose === "dictation" ? "Transcribing…" : placeholder;
 
   return (
@@ -419,7 +425,7 @@ export function Composer({ agent }: { agent: AgentSummary }) {
             <span className="composer__reply-author">{reply.role === "assistant" ? `Replying to ${agent.name}` : "Replying to your message"}</span>
             <span className="composer__reply-quote">{reply.quote}</span>
           </div>
-          <button type="button" className="icon-button icon-button--small" aria-label="Don’t reply to this message" title="Don’t reply (Esc)" onClick={() => cancelReply(agent.id)}>
+          <button type="button" className="icon-button icon-button--small" aria-label="Don’t reply to this message" title="Don’t reply (Esc)" onClick={() => cancelReply(slot)}>
             <Icon name="close" size={12} />
           </button>
         </div>
@@ -609,7 +615,7 @@ export function Composer({ agent }: { agent: AgentSummary }) {
               // Unless that Esc already cancelled dictation or a memo (the window listener above runs first).
               if (event.key === "Escape" && reply != null && !event.nativeEvent.isComposing && !event.nativeEvent.defaultPrevented) {
                 event.preventDefault();
-                cancelReply(agent.id);
+                cancelReply(slot);
               }
             }}
           />
@@ -638,8 +644,8 @@ export function Composer({ agent }: { agent: AgentSummary }) {
             {voice.kind === "listening" && dictating ? <LevelMeter recording={voice.recording} variant="ring" /> : null}
             <Icon name="mic" />
           </button>
-          {isSessionRunning(agent) && text.trim().length === 0 && attachments.length === 0 ? (
-            <button type="button" className="send-button send-button--stop" aria-label="Stop" title="Stop" onClick={() => void gateway.stopAgentRun({ id: agent.id })}>
+          {isSessionRunning(agent, sessionId) && text.trim().length === 0 && attachments.length === 0 ? (
+            <button type="button" className="send-button send-button--stop" aria-label="Stop" title="Stop" onClick={() => void gateway.stopAgentRun({ id: agent.id, ...(inChat ? {} : { sessionId }) })}>
               <Icon name="stop" />
             </button>
           ) : (

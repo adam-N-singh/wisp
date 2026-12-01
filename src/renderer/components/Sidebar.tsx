@@ -1,6 +1,7 @@
 // Agent roster sidebar. Each row has an actions menu (its … button, or a right-click); agents hidden
 // from the sidebar are listed in a "Hidden agents" group at the end, from which they can be shown again.
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+// A bot's open task threads are rows under it (Threads.tsx).
+import { type CSSProperties, Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { type AgentSummary, isAgentWorking, isSessionRunning } from "../../shared/model";
 import { MOD_LABEL } from "../shortcuts";
 import { app, openConnectApps, openDialog, openSettings, selectAgent, setShowHidden } from "../store/app";
@@ -13,6 +14,7 @@ import { AgentMenuItems, Menu } from "./AgentMenu";
 import { AgentAvatar } from "./AgentAvatar";
 import { groupActivityText } from "./GroupChat";
 import { Icon } from "./icons";
+import { SidebarThreads } from "./Threads";
 
 export function statusLine(agent: AgentSummary): { text: string; tone: "default" | "working" | "attention" } {
   if (agent.awaitingUserResponse != null) return { text: agent.awaitingUserResponse.reason === "approval" ? "Needs your approval" : "Has a question for you", tone: "attention" };
@@ -39,6 +41,7 @@ export function relativeTime(ms: number | undefined): string {
 export function Sidebar() {
   const { agents, hidden, connection } = useStore(roster);
   const selected = useStore(app, (state) => state.agentId);
+  const taskId = useStore(app, (state) => state.taskId);
   const search = useStore(app, (state) => state.search);
   const showHidden = useStore(app, (state) => state.showHidden);
   const unreadOnly = useStore(layout, (state) => state.isSidebarUnreadOnly);
@@ -55,7 +58,13 @@ export function Sidebar() {
     if (showHidden) hiddenGroup.current?.scrollIntoView({ block: "nearest" });
   }, [showHidden]);
 
-  const row = (agent: AgentSummary) => <AgentRow key={agent.id} agent={agent} selected={agent.id === selected} cursor={agent.id === cursor} menuOpen={menuFor === agent.id} onMenu={(open) => setMenuFor(open ? agent.id : null)} />;
+  // A bot's open threads are rows of their own under it.
+  const row = (agent: AgentSummary) => (
+    <Fragment key={agent.id}>
+      <AgentRow agent={agent} selected={agent.id === selected && taskId == null} cursor={agent.id === cursor} menuOpen={menuFor === agent.id} onMenu={(open) => setMenuFor(open ? agent.id : null)} />
+      {agent.isGroup ? null : <SidebarThreads agent={agent} />}
+    </Fragment>
+  );
 
   return (
     <nav className="sidebar" style={{ width }} aria-label="Agents">
