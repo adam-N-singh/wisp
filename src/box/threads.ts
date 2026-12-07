@@ -2,7 +2,10 @@
 // message in the agent's chat (makeThreadFromMessage).
 // - The fork: the thread's session starts with a copy of the chat's entries the model reads, up to
 //   and including the message (its prompt or its whole model step), as far back as the model reads
-//   at that point (the harness's context budget). The copies are `inherited`: hidden in the thread,
+//   at that point (the harness's context budget). After a compaction, that is the latest compaction
+//   whose cut is at or before the message, then the entries from its cut on: the thread starts from
+//   the chat's summary, which it never writes again (forkedEntries, repairSummary). The copies keep
+//   their seqs, so the cut and the stubs apply alike. The copies are `inherited`: hidden in the thread,
 //   but its model conversation, so the thread's first request extends the chat's at the fork and
 //   the provider's prompt cache hits. After that the thread only appends. The copy is the thread's
 //   own: starting the chat fresh leaves it.
@@ -81,6 +84,7 @@ function rootText(entry: TranscriptEntry): string {
     case "notice":
       return entry.text;
     case "event":
+    case "compaction":
       return "";
     case "send-message": {
       const message = entry.message;
@@ -92,11 +96,17 @@ function rootText(entry: TranscriptEntry): string {
   }
 }
 
-/** The copy a thread keeps of one of the chat's entries: its own object, without the user's reactions and votes. */
+/**
+ * The copy a thread keeps of one of the chat's entries: its own object, without the user's reactions
+ * and votes, and without the notes of what the agent learned (the thread's own snapshot lists that).
+ */
 function inheritedCopy(entry: TranscriptEntry): TranscriptEntry {
   const copy = structuredClone(entry);
   delete copy.reactions;
-  if (copy.kind === "message") delete copy.feedback;
+  if (copy.kind === "message") {
+    delete copy.feedback;
+    delete copy.contextNotes;
+  }
   copy.inherited = true;
   return copy;
 }
@@ -154,7 +164,7 @@ export class Threads {
     if (fromSessionId !== MAIN_SESSION) throw new ThreadError("invalid", "A thread starts from a message in the agent’s chat, not from another thread or a group chat.");
     const root = this.store.entry(agentId, entryId);
     if (root == null) throw new ThreadError("missing", "That message isn’t in this conversation any more.");
-    const inherited = forkedEntries(this.store.entries(agentId), root);
+    const inherited = forkedEntries(this.store.entries(agentId), root, this.deps.harness().agentBudget(agentId));
     if (inherited === "writing") throw new ThreadError("invalid", "Wait until the agent has finished with this message.");
     if (inherited === "too-long") throw new ThreadError("invalid", "The conversation up to this message is more than the agent reads at once, so a thread can’t start from it.");
 
@@ -265,6 +275,13 @@ export class Threads {
     this.live.delete(`${agentId}\u0000${sessionId}`);
     this.changed(agentId);
     return this.list(agentId);
+  }
+
+  /** Throws as prompted() does when the session isn't one of the agent's threads, and changes nothing. */
+  ensure(agentId: string, sessionId: string): void {
+    const taskId = taskIdOf(sessionId);
+    if (taskId == null) throw new ThreadError("missing", "That isn’t a thread.");
+    this.require(agentId, taskId);
   }
 
   /** Before a message goes to a thread: there must be one, and a finished one opens again. The user has seen what's there. */

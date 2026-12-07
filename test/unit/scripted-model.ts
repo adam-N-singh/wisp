@@ -23,10 +23,12 @@ export interface ScriptedReply {
   delayMs?: number;
   /** Never answers (until the request is aborted). */
   hang?: boolean;
-  /** Answers with this HTTP status and message instead. */
-  error?: { status: number; message: string };
+  /** Answers with this HTTP status, message and (when set) error code and Retry-After seconds instead. */
+  error?: { status: number; message: string; code?: string; retryAfterSeconds?: number };
   /** The tokens the reply reports it used, in a usage chunk at its end. */
   usage?: { input: number; output: number };
+  /** The finish reason the reply ends with (`length`, …), in place of stop or tool_calls. */
+  finish?: string;
 }
 
 export interface ScriptedModel {
@@ -41,6 +43,8 @@ const textOf = (content: unknown): string =>
 
 export async function startScriptedModel(script: (request: ScriptedRequest) => ScriptedReply | Promise<ScriptedReply>): Promise<ScriptedModel> {
   const requests: ScriptedRequest[] = [];
+  /** Replies waiting out their delayMs: cleared on close, so no timer outlives the server. */
+  const timers = new Set<NodeJS.Timeout>();
   const server: Server = createServer((request, response) => {
     let raw = "";
     request.on("data", (chunk) => (raw += chunk));
@@ -61,17 +65,25 @@ export async function startScriptedModel(script: (request: ScriptedRequest) => S
         let closed = false;
         response.on("close", () => (closed = true));
         if (reply.hang === true) return;
-        if (reply.delayMs != null) await new Promise((resolve) => setTimeout(resolve, reply.delayMs));
+        if (reply.delayMs != null) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              timers.delete(timer);
+              resolve();
+            }, reply.delayMs);
+            timers.add(timer);
+          });
+        }
         if (closed) return;
         if (reply.error != null) {
-          response.writeHead(reply.error.status, { "content-type": "application/json" });
-          response.end(JSON.stringify({ error: { message: reply.error.message } }));
+          response.writeHead(reply.error.status, { "content-type": "application/json", ...(reply.error.retryAfterSeconds != null ? { "retry-after": String(reply.error.retryAfterSeconds) } : {}) });
+          response.end(JSON.stringify({ error: { message: reply.error.message, ...(reply.error.code != null ? { code: reply.error.code } : {}) } }));
           return;
         }
         const chunks: unknown[] = [];
         if (reply.text != null && reply.text.length > 0) chunks.push({ choices: [{ delta: { content: reply.text } }] });
         (reply.toolCalls ?? []).forEach((call, index) => chunks.push({ choices: [{ delta: { tool_calls: [{ index, id: call.id, function: { name: call.name, arguments: JSON.stringify(call.args) } }] } }] }));
-        chunks.push({ choices: [{ delta: {}, finish_reason: (reply.toolCalls ?? []).length > 0 ? "tool_calls" : "stop" }] });
+        chunks.push({ choices: [{ delta: {}, finish_reason: reply.finish ?? ((reply.toolCalls ?? []).length > 0 ? "tool_calls" : "stop") }] });
         if (reply.usage != null) chunks.push({ choices: [], usage: { prompt_tokens: reply.usage.input, completion_tokens: reply.usage.output } });
         // All at once, so the harness's streaming throttle never splits a reply differently between runs.
         response.writeHead(200, { "content-type": "text/event-stream" });
@@ -96,6 +108,8 @@ export async function startScriptedModel(script: (request: ScriptedRequest) => S
     },
     close: () =>
       new Promise<void>((resolve) => {
+        for (const timer of timers) clearTimeout(timer);
+        timers.clear();
         server.closeAllConnections();
         server.close(() => resolve());
       }),

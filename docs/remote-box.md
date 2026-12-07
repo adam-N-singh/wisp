@@ -56,8 +56,9 @@ Cost:
 ## TLS
 
 - **Default: Caddy in front.** `deploy/Caddyfile` gets and renews a Let's Encrypt certificate for `BOX_DOMAIN`. It
-  forwards everything to the box with `flush_interval -1`, so the two SSE streams aren't buffered. The box listens on
-  the Compose network only (`expose`, not `ports`).
+  forwards everything to the box with `flush_interval -1`, so the two SSE streams aren't buffered. Outside the Compose
+  network, the box's port is published only on the server's loopback (`127.0.0.1:8787`), for an SSH tunnel; it is not
+  reachable from the network.
 - **In-process TLS.** Set `WISP_BOX_TLS_CERT` and `WISP_BOX_TLS_KEY` (PEM files, e.g. from certbot or your own CA).
 - **Claude Code's bridge stays local.** On the server it always gets its own plain-HTTP listener on 127.0.0.1, serving
   only `/bridge/*`, so bridge calls never face the network. The gateway port doesn't serve the bridge routes.

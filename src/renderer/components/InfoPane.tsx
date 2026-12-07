@@ -4,11 +4,13 @@ import {
   type AgentMemory,
   type AgentSummary,
   type Automation,
+  type AutomationRun,
   MAIN_SESSION,
   MAX_MEMORY_TEXT,
   MEMORY_BUDGET,
   memoryImportPrompt,
   memoryUsage,
+  type ResultDelivery,
   type Skill,
   skillCommand,
   type SkillSpec,
@@ -20,6 +22,7 @@ import { desktop, gateway, main } from "../bridge";
 import { slashCommand } from "../skill-menu";
 import { app, openAsyncTasks, openConnectApps, openDialog } from "../store/app";
 import { automations, loadAutomations, loadMemories, loadSkills, loadTodos, memories, setAutomations, setMemories, setSkills, skills, todos, todosKey } from "../store/agent-data";
+import { channels, hasPairedPhone } from "../store/channels";
 import { layout, updateLayout, type InfoTab } from "../store/layout";
 import { effectiveModel, modelLabel, modelSettings } from "../store/models";
 import { useStore } from "../store/store";
@@ -28,6 +31,7 @@ import { backgroundText } from "./activity";
 import { GroupDetails } from "./GroupChat";
 import { Icon } from "./icons";
 import { LibrarySection } from "./PageCard";
+import { deliverField, DELIVERIES, deliveryOffered, deliveryShown, NO_PHONE } from "./reach";
 import { CloudControls } from "./SettingsView";
 import { ThreadsSection } from "./Threads";
 
@@ -301,6 +305,7 @@ function Automations({ agent }: { agent: AgentSummary }) {
                 {automation.triggerDescription}
                 {automation.nextRunAt != null && automation.isEnabled ? ` · next ${new Date(automation.nextRunAt).toLocaleString()}` : ""}
                 {automation.provenance === "from_template" ? <span title="It came with the bot template this agent was made from, switched off. Read its prompt before you switch it on."> · from a template</span> : null}
+                <MissedRun runs={automation.runs} />
               </div>
               <p className="automation__prompt">{automation.prompt}</p>
               <div className="automation__actions">
@@ -330,11 +335,57 @@ function Automations({ agent }: { agent: AgentSummary }) {
   );
 }
 
+/**
+ * " · Missed <time it was due>" when the latest scheduled run was skipped because the app wasn't
+ * running. The separator is held to the label (a no-break space), so a wrap never leaves it behind.
+ */
+function MissedRun({ runs }: { runs: AutomationRun[] }) {
+  const last = runs[0];
+  if (last?.status !== "missed") return null;
+  const due = new Date(last.startedAt).toLocaleString(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return <span title={last.detail}>{" · Missed "}{due}</span>;
+}
+
+/** "Catch up missed runs": fire a run however late it is instead of recording it as missed. Off by default. */
+function CatchUpCheck({ checked, onChange }: { checked: boolean; onChange(checked: boolean): void }) {
+  return (
+    <label className="automation-form__check">
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      <span title="Otherwise a run whose time passed while the app was closed is skipped and shown as missed.">Catch up missed runs</span>
+    </label>
+  );
+}
+
+/**
+ * "Send the result to": where an automation's or scheduled skill's result goes. Shown while a phone is
+ * paired, and while the stored value sends to a phone (deliveryOffered), with a line when none is paired;
+ * a value goes into the spec only once the user picks one (deliverField).
+ */
+function DeliverChoice({ value, noPhone, onChange }: { value: ResultDelivery; noPhone: boolean; onChange(value: ResultDelivery): void }) {
+  const name = useId();
+  return (
+    <fieldset className="automation-form__choice">
+      <legend>Send the result to</legend>
+      {DELIVERIES.map((option) => (
+        <label key={option.id} className="automation-form__check">
+          <input type="radio" name={name} value={option.id} checked={value === option.id} onChange={() => onChange(option.id)} />
+          {option.label}
+        </label>
+      ))}
+      {noPhone ? <p className="form-hint">{NO_PHONE}</p> : null}
+    </fieldset>
+  );
+}
+
 /** Creates an automation, or edits one (its on/off state stays as it is). */
 function AutomationForm({ agentId, automation, onDone }: { agentId: string; automation?: Automation; onDone(): void }) {
   const [name, setName] = useState(automation?.name ?? "");
   const [prompt, setPrompt] = useState(automation?.prompt ?? "");
   const [schedule, setSchedule] = useState(automation?.trigger.schedule ?? PRESETS[0].schedule);
+  const [catchUp, setCatchUp] = useState(automation?.catchUp === true);
+  const phone = useStore(channels, hasPairedPhone);
+  const offered = deliveryOffered(phone, automation?.deliver);
+  const [deliver, setDeliver] = useState<ResultDelivery | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -342,7 +393,7 @@ function AutomationForm({ agentId, automation, onDone }: { agentId: string; auto
     event.preventDefault();
     setSaving(true);
     setError(null);
-    const spec = { name: name.trim(), prompt: prompt.trim(), trigger: { type: "cron" as const, schedule: schedule.trim() } };
+    const spec = { name: name.trim(), prompt: prompt.trim(), trigger: { type: "cron" as const, schedule: schedule.trim() }, catchUp, ...deliverField(offered, deliver) };
     try {
       setAutomations(agentId, automation == null ? await gateway.addAgentAutomation({ id: agentId, spec }) : await gateway.editAgentAutomation({ id: agentId, automationId: automation.id, spec }));
       onDone();
@@ -377,6 +428,8 @@ function AutomationForm({ agentId, automation, onDone }: { agentId: string; auto
         Cron
         <input value={schedule} onChange={(event) => setSchedule(event.target.value)} className="mono" aria-label="Cron expression" />
       </label>
+      <CatchUpCheck checked={catchUp} onChange={setCatchUp} />
+      {offered ? <DeliverChoice value={deliveryShown(automation?.deliver, deliver)} noPhone={!phone} onChange={setDeliver} /> : null}
       <div className="automation-form__actions">
         <button type="submit" className="button button--primary" disabled={saving}>
           {automation == null ? "Create" : "Save"}
@@ -535,6 +588,7 @@ function SkillCard({ agentId, skill, apply, onEdit }: { agentId: string; skill: 
         <span className="skill__command">/{skillCommand(skill.name)}</span>
         {skill.scheduleDescription != null ? ` · ${skill.scheduleDescription}` : ""}
         {trigger?.isEnabled === true && skill.nextRunAt != null ? ` · next ${new Date(skill.nextRunAt).toLocaleString()}` : ""}
+        <MissedRun runs={skill.runs} />
       </div>
       <p className="automation__prompt">{skill.description}</p>
       <div className="automation__actions">
@@ -564,6 +618,10 @@ function SkillForm({ agentId, skill, onDone }: { agentId: string; skill?: Skill;
   const [body, setBody] = useState(skill?.body ?? "");
   const [scheduled, setScheduled] = useState(skill?.trigger != null);
   const [schedule, setSchedule] = useState(skill?.trigger?.schedule ?? PRESETS[0].schedule);
+  const [catchUp, setCatchUp] = useState(skill?.trigger?.catchUp === true);
+  const phone = useStore(channels, hasPairedPhone);
+  const offered = deliveryOffered(phone, skill?.trigger?.deliver);
+  const [deliver, setDeliver] = useState<ResultDelivery | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const command = skillCommand(name);
@@ -573,7 +631,7 @@ function SkillForm({ agentId, skill, onDone }: { agentId: string; skill?: Skill;
     event.preventDefault();
     setSaving(true);
     setError(null);
-    const spec: SkillSpec = { name, description, body, trigger: scheduled ? { isEnabled: skill?.trigger?.isEnabled ?? true, schedule } : null };
+    const spec: SkillSpec = { name, description, body, trigger: scheduled ? { isEnabled: skill?.trigger?.isEnabled ?? true, schedule, catchUp, ...deliverField(offered, deliver) } : null };
     try {
       setSkills(agentId, skill == null ? await gateway.addAgentSkill({ id: agentId, spec }) : await gateway.editAgentSkill({ id: agentId, skillId: skill.id, spec }));
       onDone();
@@ -628,6 +686,8 @@ function SkillForm({ agentId, skill, onDone }: { agentId: string; skill?: Skill;
             Cron
             <input value={schedule} onChange={(event) => setSchedule(event.target.value)} className="mono" aria-label="Skill cron expression" />
           </label>
+          <CatchUpCheck checked={catchUp} onChange={setCatchUp} />
+          {offered ? <DeliverChoice value={deliveryShown(skill?.trigger?.deliver, deliver)} noPhone={!phone} onChange={setDeliver} /> : null}
         </>
       ) : null}
       {skill?.sourceRef != null ? (

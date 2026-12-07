@@ -1,37 +1,52 @@
-// Settings: General, Box, Models, Cloud computer, Permissions, Vault (VaultSettings.tsx), MCP servers, About.
+// Settings: General, Box, Reach (ReachSettings.tsx), Models, Cloud computer, Permissions, Vault (VaultSettings.tsx), MCP servers, Usage, About.
 import { useEffect, useState, type ReactNode } from "react";
 import { siteLabel } from "../../shared/agent-browser";
 import type { AppInfo, BoxLocationState, BoxServerStatus, NotificationPreferences, ThemeState, UpdateStatus } from "../../shared/edges";
 import {
   CHATGPT_USAGE_URL,
+  CUSTOM_CONTEXT_WINDOW_MAX,
+  CUSTOM_CONTEXT_WINDOW_MIN,
   DEFAULT_XAI_BASE_URL,
   type KeyedProvider,
   type LocalToolInfo,
   type McpServerSummary,
   type ModelSettings,
   PROVIDER_LABELS,
+  type ProviderId,
   type ReasoningEffort,
   type ToolPermission,
+  type UsageKind,
+  type UsageSummary,
+  type UsageTotals,
 } from "../../shared/model";
 import { gateway, main } from "../bridge";
 import { app, closeSettings, openConnectApps, openSettings, type SettingsSection } from "../store/app";
 import { loadMcpServers, mcpServers, setMcpState } from "../store/agent-data";
 import { cloudAction, cloudSettings, cloudStatus, refreshCloudStatus } from "../store/cloud";
 import { loadModels, modelSettings, setModelSettings } from "../store/models";
+import { allAgents, roster } from "../store/roster";
 import { useStore } from "../store/store";
 import { AddMcpServer, MCP_STATUS, McpSignIn, McpToolList, serverLabel } from "./ConnectApps";
 import { Icon } from "./icons";
 import { ModelPicker } from "./ModelPicker";
+import { ReachSettings } from "./ReachSettings";
 import { VaultSettings } from "./VaultSettings";
+
+// callHelper doesn't run on the Claude Code engine (it ignores those models), so they aren't offered for it.
+const HELPER_EXCLUDED: ProviderId[] = ["claude-code"];
+// Claude Code runs as its own engine and can't take over a turn part-way, so it is no fallback.
+const FALLBACK_EXCLUDED: ProviderId[] = ["claude-code"];
 
 const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "general", label: "General" },
   { id: "box", label: "Box" },
+  { id: "reach", label: "Reach" },
   { id: "model", label: "Models" },
   { id: "cloud", label: "Cloud computer" },
   { id: "permissions", label: "Permissions" },
   { id: "vault", label: "Vault" },
   { id: "mcp", label: "MCP servers" },
+  { id: "usage", label: "Usage" },
   { id: "about", label: "About" },
 ];
 
@@ -50,7 +65,7 @@ export function SettingsView() {
         ))}
       </nav>
       <div className="settings__content">
-        {section === "general" ? <General /> : section === "box" ? <Box /> : section === "model" ? <Models /> : section === "cloud" ? <Cloud /> : section === "permissions" ? <Permissions /> : section === "vault" ? <VaultSettings /> : section === "mcp" ? <Mcp /> : <About />}
+        {section === "general" ? <General /> : section === "box" ? <Box /> : section === "reach" ? <ReachSettings /> : section === "model" ? <Models /> : section === "cloud" ? <Cloud /> : section === "permissions" ? <Permissions /> : section === "vault" ? <VaultSettings /> : section === "mcp" ? <Mcp /> : section === "usage" ? <Usage /> : <About />}
       </div>
     </section>
   );
@@ -335,6 +350,12 @@ function Models() {
       </p>
       <Row title="Default model">
         <ModelPicker label="Default model" value={settings.defaultModel} onChange={(ref) => ref != null && void updateModels({ defaultModel: ref })} />
+      </Row>
+      <Row title="Helper model" description="Used for summaries and other background work. A smaller model costs less.">
+        <ModelPicker label="Helper model" value={settings.helperModel} allowDefault defaultLabel="Same as each bot" exclude={HELPER_EXCLUDED} onChange={(ref) => void updateModels({ helperModel: ref })} />
+      </Row>
+      <Row title="Fallback model" description="Used for the rest of a turn when an agent’s own model is unavailable.">
+        <ModelPicker label="Fallback model" value={settings.fallbackModel} allowDefault defaultLabel="None" exclude={FALLBACK_EXCLUDED} onChange={(ref) => void updateModels({ fallbackModel: ref })} />
       </Row>
       <Row title="Reasoning effort" description="How long reasoning models think before acting. Higher is slower and uses more tokens.">
         <select value={settings.reasoningEffort} onChange={(event) => void updateModels({ reasoningEffort: event.target.value as ReasoningEffort })} aria-label="Reasoning effort">
@@ -651,8 +672,55 @@ function CustomCard({ settings }: { settings: ModelSettings }) {
         ))}
       </div>
       {configured ? <ApiKeyForm provider="custom" hasKey={settings.custom.hasApiKey} placeholder="API key (if the endpoint needs one)" /> : null}
+      {configured ? <ContextWindowForm value={settings.customContextWindow} onError={setError} /> : null}
       {error != null ? <div className="form-error">{error}</div> : null}
     </ProviderCard>
+  );
+}
+
+export const CONTEXT_WINDOW_RANGE = `Enter a whole number of tokens between ${CUSTOM_CONTEXT_WINDOW_MIN.toLocaleString("en-US")} and ${CUSTOM_CONTEXT_WINDOW_MAX.toLocaleString("en-US")}.`;
+
+/**
+ * The context window typed in Settings: null when it's left empty, "invalid" unless it's digits, with
+ * or without thousands separators (a comma, a space or a thin space), in the range the box takes.
+ */
+export function parseContextWindow(text: string): number | null | "invalid" {
+  const typed = text.trim();
+  if (typed.length === 0) return null;
+  if (!/^(?:\d+|\d{1,3}(?:[,  ]\d{3})+)$/.test(typed)) return "invalid";
+  const tokens = Number(typed.replace(/[,  ]/g, ""));
+  return Number.isSafeInteger(tokens) && tokens >= CUSTOM_CONTEXT_WINDOW_MIN && tokens <= CUSTOM_CONTEXT_WINDOW_MAX ? tokens : "invalid";
+}
+
+const formatTokens = (tokens: number | null) => (tokens != null ? tokens.toLocaleString("en-US") : "");
+
+/** The custom endpoint's context window, so its conversations are summarised before they outgrow it. */
+function ContextWindowForm({ value, onError }: { value: number | null; onError: (error: string | null) => void }) {
+  const [text, setText] = useState(formatTokens(value));
+  const save = async () => {
+    onError(null);
+    const tokens = parseContextWindow(text);
+    if (tokens === "invalid") return onError(CONTEXT_WINDOW_RANGE);
+    try {
+      await updateModels({ customContextWindow: tokens });
+      setText(formatTokens(tokens));
+    } catch (cause) {
+      onError(errorText(cause));
+    }
+  };
+  return (
+    <div className="form">
+      <label>
+        Context window (tokens)
+        <span className="inline-form">
+          <input className="mono" inputMode="numeric" value={text} onChange={(event) => setText(event.target.value)} placeholder="128,000" aria-label="Context window (tokens)" />
+          <button type="button" className="button" onClick={() => void save()}>
+            Save
+          </button>
+        </span>
+      </label>
+      <p className="muted">Leave it empty if you don’t know it: 128,000 is assumed.</p>
+    </div>
   );
 }
 
@@ -944,6 +1012,137 @@ function McpTools({ server }: { server: McpServerSummary }) {
       <summary>Show tools</summary>
       {open ? <McpToolList server={server} /> : null}
     </details>
+  );
+}
+
+const USAGE_RANGES = [7, 30, 90] as const;
+const KIND_LABELS: Record<UsageKind, string> = { chat: "Chat", automation: "Automations", subagent: "Subagents", compaction: "Compaction", review: "Review", judge: "Judge" };
+const count = (value: number) => value.toLocaleString("en-US");
+
+/** The columns every usage table shares: a name, then three numbers of fixed width, so the tables line up. */
+function UsageColumns() {
+  return (
+    <colgroup>
+      <col />
+      <col className="usage-table__number-col" />
+      <col className="usage-table__number-col" />
+      <col className="usage-table__number-col" />
+    </colgroup>
+  );
+}
+
+/** A table of token sums, one row per group: its label, then steps, input and output. */
+function UsageTable({ label, rows }: { label: string; rows: Array<UsageTotals & { key: string; name: string }> }) {
+  return (
+    <table className="usage-table">
+      <UsageColumns />
+      <thead>
+        <tr>
+          <th>{label}</th>
+          <th className="usage-table__number">Steps</th>
+          <th className="usage-table__number">Input</th>
+          <th className="usage-table__number">Output</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.key}>
+            <td>{row.name}</td>
+            <td className="usage-table__number">{count(row.steps)}</td>
+            <td className="usage-table__number">{count(row.input)}</td>
+            <td className="usage-table__number">{count(row.output)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+/** What the bots' model steps used over the last 7, 30 or 90 days, as the box's usage log has it. */
+function Usage() {
+  const [days, setDays] = useState<(typeof USAGE_RANGES)[number]>(7);
+  const [summary, setSummary] = useState<UsageSummary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const agents = allAgents(useStore(roster));
+
+  useEffect(() => {
+    let current = true;
+    setError(null);
+    gateway
+      .usageSummary({ days })
+      .then((next) => current && setSummary(next))
+      .catch((failure: unknown) => current && setError(errorText(failure)));
+    return () => {
+      current = false;
+    };
+  }, [days]);
+
+  const botName = (agentId: string) => agents.find((agent) => agent.id === agentId)?.name ?? "Deleted bot";
+  const totals = summary?.totals;
+  return (
+    <div className="settings-section">
+      <h2>Usage</h2>
+      <p className="muted">Tokens the bots’ model steps used, as each provider reported them. Summaries of long conversations count under Compaction; the helper model’s other background work and Claude Code turns aren’t counted. A retried attempt counts as a step of its own; an attempt that failed before the provider reported its tokens isn’t counted.</p>
+      <Row title="Period">
+        <div className="segmented">
+          {USAGE_RANGES.map((option) => (
+            <button key={option} type="button" className={days === option ? "segmented--active" : ""} onClick={() => setDays(option)}>
+              {option} days
+            </button>
+          ))}
+        </div>
+      </Row>
+      {error != null ? <div className="form-error">{error}</div> : null}
+      {summary == null || totals == null ? null : totals.steps === 0 ? (
+        <p className="muted usage-empty">No model steps in the last {days} days.</p>
+      ) : (
+        <>
+          <Row title="Input tokens">
+            <span className="usage-total">{count(totals.input)}</span>
+          </Row>
+          <Row title="Output tokens">
+            <span className="usage-total">{count(totals.output)}</span>
+          </Row>
+          <Row title="Read from cache" description="Of the input tokens, the share the provider read from its cache.">
+            <span className="usage-total">{totals.input > 0 ? `${Math.round((totals.cached / totals.input) * 100)}%` : "n/a"}</span>
+          </Row>
+          <h3>By bot</h3>
+          <UsageTable label="Bot" rows={summary.byAgent.map((row) => ({ ...row, key: row.agentId, name: botName(row.agentId) }))} />
+          <h3>By day</h3>
+          <UsageTable label="Day" rows={summary.byDay.map((row) => ({ ...row, key: row.day, name: row.day }))} />
+          <h3>By kind</h3>
+          <UsageTable label="Kind" rows={summary.byKind.map((row) => ({ ...row, key: row.kind, name: KIND_LABELS[row.kind] ?? row.kind }))} />
+          <h3>By model</h3>
+          <UsageTable label="Model" rows={summary.byModel.map((row) => ({ ...row, key: row.model, name: row.model }))} />
+          <h3>Most used tools</h3>
+          {summary.tools.length === 0 ? (
+            <p className="muted">No tool calls.</p>
+          ) : (
+            <table className="usage-table">
+              <UsageColumns />
+              <thead>
+                <tr>
+                  <th>Tool</th>
+                  <th className="usage-table__number" colSpan={3}>
+                    Calls
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {summary.tools.slice(0, 10).map((tool) => (
+                  <tr key={tool.name}>
+                    <td className="mono">{tool.name}</td>
+                    <td className="usage-table__number" colSpan={3}>
+                      {count(tool.calls)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 

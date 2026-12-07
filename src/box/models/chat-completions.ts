@@ -1,6 +1,7 @@
 // OpenAI-compatible `/chat/completions` with streamed tool calling: xAI's API
 // and any custom endpoint (OpenRouter, a local server, …).
-import { type ConvItem, type ModelRequest, ModelError, readErrorBody, type ResolvedModel, sseData, type StreamEvent, toDataUrl, type ToolCall } from "./types";
+import { parseRetryAfter } from "./errors";
+import { type ConvItem, type ModelRequest, ModelError, PROGRESS, readErrorBody, type ResolvedModel, sseData, type StreamEvent, toDataUrl, type ToolCall } from "./types";
 
 type ChatContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
 
@@ -54,6 +55,7 @@ export async function* streamChatCompletions(model: Extract<ResolvedModel, { kin
         tools: request.tools.length > 0 ? request.tools : undefined,
         tool_choice: request.tools.length > 0 ? "auto" : undefined,
         temperature: model.temperature ?? undefined,
+        max_tokens: request.maxOutputTokens,
         stream: true,
         ...(withUsage ? { stream_options: { include_usage: true } } : {}),
       }),
@@ -63,12 +65,12 @@ export async function* streamChatCompletions(model: Extract<ResolvedModel, { kin
   if (response.status === 400) {
     // Not every OpenAI-compatible provider accepts stream_options; retry once without it.
     const error = await readErrorBody(response);
-    if (!/stream_options|include_usage/i.test(error.message)) throw new ModelError(400, error.message.slice(0, 2000), error.code, provider);
+    if (!/stream_options|include_usage/i.test(error.message)) throw new ModelError(400, error.message.slice(0, 2000), error.code, provider, parseRetryAfter(response.headers.get("retry-after"), Date.now()));
     response = await post(false);
   }
   if (!response.ok || response.body == null) {
     const error = await readErrorBody(response);
-    throw new ModelError(response.status, error.message.slice(0, 2000), error.code, provider);
+    throw new ModelError(response.status, error.message.slice(0, 2000), error.code, provider, parseRetryAfter(response.headers.get("retry-after"), Date.now()));
   }
 
   // Tool-call arguments arrive as fragments keyed by index; assemble them and
@@ -77,30 +79,36 @@ export async function* streamChatCompletions(model: Extract<ResolvedModel, { kin
   let finishReason = "stop";
   for await (const data of sseData(response.body, request.signal)) {
     if (data === "[DONE]") break;
+    // What this chunk becomes. One that becomes nothing else (tool-call fragments, an empty delta, a
+    // keep-alive) is progress for the watchdog.
+    const out: StreamEvent[] = [];
     let chunk: any;
     try {
       chunk = JSON.parse(data);
     } catch {
-      continue;
+      chunk = {};
     }
     if (chunk.error != null) throw new ModelError(500, String(chunk.error.message ?? JSON.stringify(chunk.error)).slice(0, 2000), chunk.error.code ?? null, provider);
     if (chunk.usage != null) {
-      yield { type: "usage", inputTokens: chunk.usage.prompt_tokens ?? 0, outputTokens: chunk.usage.completion_tokens ?? 0, cachedTokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0 };
+      out.push({ type: "usage", inputTokens: chunk.usage.prompt_tokens ?? 0, outputTokens: chunk.usage.completion_tokens ?? 0, cachedTokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0 });
     }
     const choice = chunk.choices?.[0];
-    if (choice == null) continue;
-    const delta = choice.delta ?? {};
-    if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) yield { type: "reasoning", delta: delta.reasoning_content };
-    if (typeof delta.content === "string" && delta.content.length > 0) yield { type: "text", delta: delta.content };
-    for (const fragment of delta.tool_calls ?? []) {
-      const index = typeof fragment.index === "number" ? fragment.index : calls.size;
-      const call = calls.get(index) ?? { id: "", type: "function" as const, function: { name: "", arguments: "" } };
-      if (fragment.id) call.id = fragment.id;
-      if (fragment.function?.name) call.function.name += fragment.function.name;
-      if (fragment.function?.arguments) call.function.arguments += fragment.function.arguments;
-      calls.set(index, call);
+    if (choice != null) {
+      const delta = choice.delta ?? {};
+      if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) out.push({ type: "reasoning", delta: delta.reasoning_content });
+      if (typeof delta.content === "string" && delta.content.length > 0) out.push({ type: "text", delta: delta.content });
+      for (const fragment of delta.tool_calls ?? []) {
+        const index = typeof fragment.index === "number" ? fragment.index : calls.size;
+        const call = calls.get(index) ?? { id: "", type: "function" as const, function: { name: "", arguments: "" } };
+        if (fragment.id) call.id = fragment.id;
+        if (fragment.function?.name) call.function.name += fragment.function.name;
+        if (fragment.function?.arguments) call.function.arguments += fragment.function.arguments;
+        calls.set(index, call);
+      }
+      if (choice.finish_reason) finishReason = choice.finish_reason;
     }
-    if (choice.finish_reason) finishReason = choice.finish_reason;
+    if (out.length === 0) yield PROGRESS;
+    else yield* out;
   }
   for (const [index, call] of [...calls.entries()].sort(([a], [b]) => a - b)) {
     yield { type: "tool-call", call: { ...call, id: call.id || `call_${index}_${Date.now().toString(36)}` } };
@@ -112,7 +120,7 @@ export async function listChatCompletionsModels(baseUrl: string, apiKey: string)
   const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, { headers: apiKey.length > 0 ? { authorization: `Bearer ${apiKey}` } : {} });
   if (!response.ok) {
     const error = await readErrorBody(response);
-    throw new ModelError(response.status, error.message, error.code);
+    throw new ModelError(response.status, error.message, error.code, undefined, parseRetryAfter(response.headers.get("retry-after"), Date.now()));
   }
   const json = (await response.json()) as { data?: Array<{ id: string }> };
   return (json.data ?? []).map((model) => model.id).sort();

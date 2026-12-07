@@ -64,9 +64,17 @@ async function start(boot: Bootstrap, controlPort: MessagePortMainLike): Promise
   );
   parentPort.postMessage({ type: "ready", port: box.port });
 
+  // Where the process is ended gracefully (SIGTERM on POSIX), the phone channel's worker gets its few
+  // seconds to save the session; the box exits either way. On Windows main's stop kills this process at
+  // once, so this does not run: the saved session is then as of the worker's last save, at most about a
+  // second old, and an ignored count not yet written is lost. The graceful path is the box server's.
+  // Main's stop both closes the control port and kills the process, so this can run twice: once is enough.
+  let closing = false;
   const shutdown = () => {
-    box.close();
-    process.exit(0);
+    if (closing) return;
+    closing = true;
+    setTimeout(() => process.exit(0), 7_000).unref();
+    void box.close().finally(() => process.exit(0));
   };
   process.on("SIGTERM", shutdown);
   control.closed.then(shutdown);

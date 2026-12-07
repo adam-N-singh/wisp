@@ -222,7 +222,7 @@ test("skills store: a SKILL.md and an index per agent, kept front matter, hand-a
 test("harness: skills are listed for the model, load_skill reads one, and a /command prompt carries it", async () => {
   const { store, harness } = setup();
   const row = store.getAgent("a1")!;
-  assert.equal(harness.toolSpecs(row).some((spec) => spec.function.name === "load_skill"), false, "no skills, no load_skill");
+  assert.ok(harness.toolSpecs(row).some((spec) => spec.function.name === "load_skill"), "offered with no skills too: a skill saved later can be loaded");
   assert.doesNotMatch(harness.systemPrompt(row), /## Skills/);
 
   const weekly = store.putSkill(buildSkill("a1", { name: "Weekly report", description: "Use when the user asks\nfor the weekly report.", body: "WEEKLY-STEPS: collect PRs.", trigger: null }, []));

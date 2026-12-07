@@ -8,10 +8,26 @@ import { useStore } from "../store/store";
 const DEFAULT_VALUE = "__default__";
 const OTHER_PREFIX = "__other__:";
 
-export function ModelPicker({ value, onChange, allowDefault = false, label }: { value: ModelRef | null; onChange: (next: ModelRef | null) => void; allowDefault?: boolean; label: string }) {
+export function ModelPicker({
+  value,
+  onChange,
+  allowDefault = false,
+  defaultLabel = "App default",
+  exclude = [],
+  label,
+}: {
+  value: ModelRef | null;
+  onChange: (next: ModelRef | null) => void;
+  /** Offer a first option that stores null, named defaultLabel. */
+  allowDefault?: boolean;
+  defaultLabel?: string;
+  /** Providers left out of the list (one whose models can't do the job, like Claude Code for the helper model). */
+  exclude?: ProviderId[];
+  label: string;
+}) {
   const settings = useStore(modelSettings);
   const lists = useStore(modelLists);
-  const providers = readyProviders(settings);
+  const providers = readyProviders(settings).filter((provider) => !exclude.includes(provider));
   const [other, setOther] = useState<{ provider: ProviderId; text: string } | null>(null);
 
   const providerKey = providers.join(",");
@@ -51,7 +67,7 @@ export function ModelPicker({ value, onChange, allowDefault = false, label }: { 
           }
         }}
       >
-        {allowDefault ? <option value={DEFAULT_VALUE}>App default</option> : null}
+        {allowDefault ? <option value={DEFAULT_VALUE}>{defaultLabel}</option> : null}
         {missing ? <option value={selected}>{`${value!.model} · ${PROVIDER_LABELS[value!.provider]} (not connected)`}</option> : null}
         {groups.map(({ provider, list, options }) => (
           <optgroup key={provider} label={`${PROVIDER_LABELS[provider]}${list?.loading ? " (loading…)" : list?.error != null ? " (couldn't list models)" : ""}`}>

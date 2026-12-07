@@ -37,8 +37,8 @@ const main = new Proxy({} as Record<string, unknown>, {
   get: () => async () => null,
 });
 
-// An empty boot snapshot and environment: stores that read them when they load (the model settings) start empty.
-(globalThis as { window?: unknown }).window = { desktop: { gateway, main, boot: {}, environment: {} } };
+// An empty boot snapshot and environment: stores that read them when they load (the model settings) start empty. Listeners a store adds when it loads (the app store's focus) hear nothing.
+(globalThis as { window?: unknown }).window = { desktop: { gateway, main, boot: {}, environment: {} }, addEventListener: () => undefined, removeEventListener: () => undefined };
 
 /** A promise and the means to settle it, for an answer that comes when the test says. */
 export function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {

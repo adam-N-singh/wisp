@@ -227,7 +227,7 @@ test("an explore subagent gets only read-only tools, and a subagent's call to a 
   send("a1", "explore it");
   await idle("a1", "the parent's turn");
   const child = model.requests.find(isChild)!;
-  assert.deepEqual(tools(child), ["list_automations", "read_canvas", "read_document", "read_file", "web_fetch"], "what changes nothing");
+  assert.deepEqual(tools(child), ["list_automations", "load_skill", "read_canvas", "read_document", "read_file", "web_fetch"], "what changes nothing");
   assert.match(child.system, /explore subagent, read-only/);
 
   const [info] = subagents();
@@ -854,7 +854,7 @@ test("an explore subagent on the cloud computer gets only its tools that read or
   send("a1", "explore the cloud computer");
   await idle("a1", "the explore turn");
   const explore = model.requests.find(isChild)!;
-  assert.deepEqual(tools(explore), ["await_command", "list_automations", "list_directory", "read_canvas", "read_document", "read_file", "search_files", "take_screenshot", "web_fetch"], "no stop_command, mouse moves or scrolls");
+  assert.deepEqual(tools(explore), ["await_command", "list_automations", "list_directory", "load_skill", "read_canvas", "read_document", "read_file", "search_files", "take_screenshot", "web_fetch"], "no stop_command, mouse moves or scrolls");
   send("a1", "work on the cloud computer");
   await idle("a1", "the general turn");
   const general = model.requests.filter(isChild)[1];

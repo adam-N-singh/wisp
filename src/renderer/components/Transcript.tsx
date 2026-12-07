@@ -12,6 +12,7 @@ import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, us
 import {
   type AgentSummary,
   type AgentTask,
+  type CompactionEntry,
   type CurrentActivity,
   type EventEntry,
   type InvokedSkill,
@@ -39,61 +40,17 @@ import { AgentAvatar } from "./AgentAvatar";
 import { Avatar } from "./Avatar";
 import { CredentialCard } from "./CredentialCard";
 import { GroupActivity, namesText } from "./GroupChat";
-import { Icon, type IconName } from "./icons";
+import { Icon, type IconName, SentViaMark } from "./icons";
 import { Markdown } from "./Markdown";
 import { FeedbackReasons, MessageFooter, MessageToolbar, ReplyQuote } from "./MessageActions";
 import { PageCard, PageEditsLine } from "./PageCard";
 import { TaskCard } from "./Threads";
-import { startOfDay, timestampLabel } from "./time";
+import { timestampLabel } from "./time";
+import { rowKey, toRows } from "./transcript-rows";
 import { VisualizationCard } from "./VisualizationCard";
 import { PendingVoiceMemo, ReadAloud, VoiceMemoMessage } from "./Voice";
 
-type Row =
-  | { kind: "time"; id: string; at: number }
-  | { kind: "entry"; entry: TranscriptEntry }
-  | { kind: "tools"; id: string; calls: ToolCallEntry[] }
-  | { kind: "pending"; send: PendingSend };
-
-/** A gap this long between rows starts a new timestamp row, as a new day does. */
-const TIMESTAMP_GAP_MS = 15 * 60_000;
-
 const fullFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short" });
-
-function toRows(entries: TranscriptEntry[], pending: PendingSend[]): Row[] {
-  const rows: Row[] = [];
-  let previous: number | null = null;
-  const stamp = (at: number, key: string) => {
-    if (previous == null || at - previous >= TIMESTAMP_GAP_MS || startOfDay(at) !== startOfDay(previous)) rows.push({ kind: "time", id: `time-${key}`, at });
-    previous = at;
-  };
-  for (const entry of entries) {
-    // A thread's copy of the chat it was made from is its context, not its conversation.
-    if (entry.inherited === true) continue;
-    if (entry.kind === "tool-call") {
-      const last = rows[rows.length - 1];
-      if (last?.kind === "tools") {
-        last.calls.push(entry);
-        previous = entry.timestampMs;
-      } else {
-        stamp(entry.timestampMs, entry.id);
-        rows.push({ kind: "tools", id: `tools-${entry.id}`, calls: [entry] });
-      }
-      continue;
-    }
-    if (entry.kind === "message" && entry.role === "assistant" && entry.content.length === 0 && (entry.reasoning ?? "").length === 0) continue;
-    // What the box told the agent (a background task's end, a thread finishing) isn't part of the chat.
-    if (entry.kind === "message" && entry.suppressed != null) continue;
-    stamp(entry.timestampMs, entry.id);
-    rows.push({ kind: "entry", entry });
-  }
-  for (const send of pending) {
-    stamp(send.createdAt, send.clientNonce);
-    rows.push({ kind: "pending", send });
-  }
-  return rows;
-}
-
-const rowKey = (row: Row) => (row.kind === "entry" ? row.entry.id : row.kind === "pending" ? row.send.clientNonce : row.id);
 
 /** Re-renders once a minute, so "Today" turns into "Yesterday" at midnight. */
 function useMinuteClock(): number {
@@ -326,6 +283,13 @@ export function Transcript({ agent, sessionId = MAIN_SESSION, task, empty }: { a
                 </div>
               );
             }
+            if (row.kind === "divider") {
+              return (
+                <div key={row.id} className="transcript__row" data-row-key={row.id}>
+                  <CompactionView entry={row.entry} stubsOnly={row.variant === "stubs"} />
+                </div>
+              );
+            }
             if (row.kind === "tools") return <ToolGroup key={row.id} rowKey={row.id} calls={row.calls} />;
             if (row.kind === "pending") return <PendingRow key={row.send.clientNonce} agent={agent} sessionId={sessionId} send={row.send} />;
             const entry = row.entry;
@@ -409,8 +373,38 @@ function EntryView({ at, entry }: { at: Surroundings; entry: TranscriptEntry }) 
     case "send-message":
       return <SendMessageView at={at} entry={entry} />;
     default:
+      // A compaction is drawn where its cut is, as a row of its own (transcript-rows.ts).
       return null;
   }
+}
+
+/**
+ * Where the model's copy of the conversation was compacted: a divider above the first message it
+ * reads in full, which opens to the summary it reads in place of what came before; or, above the
+ * stub line, a plain line saying older tool output was trimmed.
+ */
+function CompactionView({ entry, stubsOnly }: { entry: CompactionEntry; stubsOnly: boolean }) {
+  const [open, setOpen] = useState(false);
+  const summary = entry.summary;
+  if (stubsOnly || summary == null)
+    return (
+      <div className="compaction-divider">
+        <span>Older tool output trimmed</span>
+      </div>
+    );
+  return (
+    <>
+      <button type="button" className="compaction-divider compaction-divider--toggle" aria-expanded={open} title={open ? "Hide the summary" : "Show the summary the agent reads"} onClick={() => setOpen((value) => !value)}>
+        <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
+        <span>Earlier messages summarised</span>
+      </button>
+      {open ? (
+        <div className="compaction-summary">
+          <Markdown text={summary} />
+        </div>
+      ) : null}
+    </>
+  );
 }
 
 /** Who wrote the message a reply quotes. */
@@ -444,6 +438,10 @@ function UserMessage({ at, entry }: { at: Surroundings; entry: MessageEntry }) {
       ) : entry.source === "desktop-mount" ? (
         <span className="message__tag">
           <Icon name="mount" size={12} /> From desktop
+        </span>
+      ) : entry.via != null ? (
+        <span className="message__tag">
+          <SentViaMark via={entry.via} />
         </span>
       ) : null}
       {entry.skill != null ? <SkillChip skill={entry.skill} /> : null}

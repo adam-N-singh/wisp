@@ -14,7 +14,8 @@
 //   loop paused (`pause_turn`) is continued by sending it back unchanged.
 import Anthropic from "@anthropic-ai/sdk";
 import type { ReplayState, WebSource } from "../../shared/model";
-import { type ConvItem, mergeSources, type ModelRequest, ModelError, refusedSearch, type ResolvedModel, type StreamEvent, type ToolCall, type ToolSpec } from "./types";
+import { parseRetryAfter } from "./errors";
+import { type ConvItem, mergeSources, type ModelRequest, ModelError, PROGRESS, refusedSearch, type ResolvedModel, type StreamEvent, type ToolCall, type ToolSpec } from "./types";
 
 type Model = Extract<ResolvedModel, { kind: "anthropic" }>;
 type MessageParam = Anthropic.Beta.Messages.BetaMessageParam;
@@ -151,7 +152,7 @@ function parseArgs(text: string): Record<string, unknown> {
 }
 
 function client(model: Model): Anthropic {
-  return new Anthropic({ apiKey: model.apiKey, maxRetries: 2, ...(model.baseUrl != null ? { baseURL: model.baseUrl } : {}) });
+  return new Anthropic({ apiKey: model.apiKey, maxRetries: 0, ...(model.baseUrl != null ? { baseURL: model.baseUrl } : {}) });
 }
 
 export async function* streamAnthropic(model: Model, request: ModelRequest): AsyncGenerator<StreamEvent> {
@@ -164,7 +165,7 @@ export async function* streamAnthropic(model: Model, request: ModelRequest): Asy
     const tools: Anthropic.Beta.Messages.BetaToolUnion[] = [...toAnthropicTools(request.tools), ...(webSearch ? [WEB_SEARCH_TOOL] : [])];
     return {
       model: model.ref.model,
-      max_tokens: MAX_TOKENS,
+      max_tokens: request.maxOutputTokens != null ? Math.min(request.maxOutputTokens, MAX_TOKENS) : MAX_TOKENS,
       system: [{ type: "text", text: request.system }],
       messages: toAnthropicMessages(request.items, { webSearch: webSearch && replaySearch }),
       ...(tools.length > 0 ? { tools } : {}),
@@ -188,28 +189,34 @@ export async function* streamAnthropic(model: Model, request: ModelRequest): Asy
       const searches = new Map<number, string>();
       for await (const event of stream) {
         started = true;
+        // What this event becomes. One that becomes nothing else (message_start, a tool call's input as
+        // it streams, a thinking signature) is progress for the watchdog. The SDK drops pings itself.
+        const out: StreamEvent[] = [];
         if (event.type === "content_block_start") {
           if (event.content_block.type === "server_tool_use" && event.content_block.name === "web_search") {
             searches.set(event.index, "");
-            yield { type: "search", source: "web", query: null };
+            out.push({ type: "search", source: "web", query: null });
           }
         } else if (event.type === "content_block_stop") {
           const input = searches.get(event.index);
-          if (input == null) continue;
-          searches.delete(event.index);
-          const query = searchQuery(input);
-          if (query != null) yield { type: "search", source: "web", query };
+          if (input != null) {
+            searches.delete(event.index);
+            const query = searchQuery(input);
+            if (query != null) out.push({ type: "search", source: "web", query });
+          }
         } else if (event.type === "content_block_delta") {
-          if (event.delta.type === "text_delta" && event.delta.text.length > 0) yield { type: "text", delta: event.delta.text };
-          else if (event.delta.type === "thinking_delta" && event.delta.thinking.length > 0) yield { type: "reasoning", delta: event.delta.thinking };
+          if (event.delta.type === "text_delta" && event.delta.text.length > 0) out.push({ type: "text", delta: event.delta.text });
+          else if (event.delta.type === "thinking_delta" && event.delta.thinking.length > 0) out.push({ type: "reasoning", delta: event.delta.thinking });
           else if (event.delta.type === "input_json_delta" && searches.has(event.index)) searches.set(event.index, (searches.get(event.index) ?? "") + event.delta.partial_json);
         }
+        if (out.length === 0) yield PROGRESS;
+        else yield* out;
       }
       message = await stream.finalMessage();
     } catch (error) {
       if (request.signal.aborted) return;
       const failure = toModelError(error);
-      if (started || failure.status !== 400) throw failure;
+      if (started || !(failure instanceof ModelError) || failure.status !== 400) throw failure;
       // Earlier search blocks the API won't take back: send those steps as their text.
       if (webSearch && replaySearch && /tool use with id|web_search_tool_result/i.test(failure.body)) {
         replaySearch = false;
@@ -265,12 +272,21 @@ function searchQuery(input: string): string | null {
   }
 }
 
-function toModelError(error: unknown): ModelError {
+/**
+ * The SDK's error as a ModelError. A connection that failed has no HTTP status: a timeout becomes
+ * 408 and any other failure 0, so they classify as a timeout and a network error, not a busy server.
+ * Anything that isn't the SDK's error is returned as it is: no request failed, so nothing says a
+ * retry would help.
+ */
+export function toModelError(error: unknown): unknown {
+  if (error instanceof Anthropic.APIConnectionTimeoutError) return new ModelError(408, error.message, null, "Anthropic");
+  if (error instanceof Anthropic.APIConnectionError) return new ModelError(0, error.message, null, "Anthropic");
   if (error instanceof Anthropic.APIError) {
     const body = error.error as { error?: { type?: string; message?: string } } | undefined;
-    return new ModelError(error.status ?? 500, body?.error?.message ?? error.message, body?.error?.type ?? null, "Anthropic");
+    const retryAfterMs = parseRetryAfter(error.headers?.get("retry-after") ?? null, Date.now());
+    return new ModelError(error.status ?? 500, body?.error?.message ?? error.message, body?.error?.type ?? null, "Anthropic", retryAfterMs);
   }
-  return new ModelError(500, error instanceof Error ? error.message : String(error), null, "Anthropic");
+  return error;
 }
 
 export async function listAnthropicModels(model: Model): Promise<Array<{ id: string; label?: string }>> {

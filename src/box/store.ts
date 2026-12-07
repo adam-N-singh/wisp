@@ -10,7 +10,10 @@
 //   sessions/<agentId>/index.json    {schemaVersion, sessions: {sessionId: SessionState}}: what else a
 //                                    session keeps (its Claude Code session; a task thread's session,
 //                                    the thread: its name, status, pin, unread reply, root message; a
-//                                    subagent's, the subagent: its type, title, prompt, status, result)
+//                                    subagent's, the subagent: its type, title, prompt, status, result;
+//                                    the main one's is keyed "")
+//   sessions/<agentId>/<session>.prompt.json  the system prompt and tools its conversation is sent
+//                                    (PromptSnapshot, prompt-snapshot.ts); the main session's is main.prompt.json
 //   automations.json                 {schemaVersion, automations: Automation[]}
 //   skills/<agentId>/<skillId>.md    a SKILL.md: `name` and `description` front matter, then the instructions
 //                                    (a .md file added by hand is picked up on the next start)
@@ -68,6 +71,7 @@ import type { AsyncTaskRecord } from "./async-tasks";
 import type { SubagentRecord } from "./subagents";
 import { describeCron } from "./cron";
 import type { IndexedPlugin, MarketplaceIndex, MarketplaceRecord } from "./marketplace";
+import type { PromptSnapshot } from "./prompt-snapshot";
 import { parseSkillFile, skillFileText, skillFromMarkdown } from "./skills";
 
 /** What a skill's SKILL.md doesn't hold. */
@@ -102,7 +106,7 @@ export interface PageRecord {
   sessionCards?: Record<string, string>;
 }
 
-/** What a session other than the main one keeps besides its transcript and todos. */
+/** What a session keeps besides its transcript and todos (the main session's is keyed "" in index.json). */
 export interface SessionState {
   /** The Claude Code session it continues, and the last user message that has seen (the main session's is on the agent's row). */
   claudeCodeSession?: { id: string; lastUserSeq: number } | null;
@@ -110,6 +114,14 @@ export interface SessionState {
   task?: TaskRecord;
   /** A subagent's session: the subagent (subagents.ts). */
   subagent?: SubagentRecord;
+  /**
+   * The last request's size: in tokens as the provider counted it, in characters as the harness measured
+   * it, and the model (a formatted ref) that counted it. A size kept without its model (an older box's) is
+   * never used to scale another request's estimate.
+   */
+  lastInput?: { tokens: number; chars: number; model?: string };
+  /** After the helper failed to write a summary: how many times in a row, and when it may be asked again (compactIfNeeded). */
+  compaction?: { failures: number; retryAt: number };
 }
 
 /**
@@ -288,6 +300,10 @@ export class BoxStore {
    */
   readonly installedPluginsWhole: boolean;
   private pluginSkillList: PluginSkill[] = [];
+  /** Each agent's sessions/<agentId>/index.json as last read or written, by agent (only this process writes it). */
+  private sessionStateCache = new Map<string, Record<string, SessionState>>();
+  /** Sessions' prompt snapshots as last read or written, by sessionKey; null: there is none. */
+  private promptCache = new Map<string, PromptSnapshot | null>();
 
   constructor(readonly dataDir: string) {
     for (const sub of ["transcripts", "todos", "attachments", "workspaces", "skills", "memories", "templates", "pages", "marketplaces", "plugins"]) mkdirSync(join(dataDir, sub), { recursive: true });
@@ -348,6 +364,8 @@ export class BoxStore {
     rmSync(join(this.dataDir, "transcripts", `${id}.jsonl`), { force: true });
     rmSync(join(this.dataDir, "todos", `${id}.json`), { force: true });
     for (const key of [...this.transcripts.keys()]) if (key.startsWith(`${id}\u0000`)) this.transcripts.delete(key);
+    this.sessionStateCache.delete(id);
+    for (const key of [...this.promptCache.keys()]) if (key === id || key.startsWith(`${id}\u0000`)) this.promptCache.delete(key);
     if (/^[\w-]+$/.test(id)) rmSync(join(this.dataDir, "sessions", id), { recursive: true, force: true });
     this.automations = this.automations.filter((automation) => automation.agentId !== id);
     this.saveAutomations();
@@ -565,42 +583,104 @@ export class BoxStore {
       .sort();
   }
 
-  /** Deletes one of the agent's other sessions: its transcript, todos and state. */
+  /** Deletes one of the agent's other sessions: its transcript, todos, state and prompt snapshot. */
   deleteSession(agentId: string, sessionId: string): void {
     const dir = this.sessionDir(agentId, sessionId);
     this.transcripts.delete(sessionKey(agentId, sessionId));
     rmSync(join(dir, `${sessionFileName(sessionId)}.jsonl`), { force: true });
     rmSync(join(dir, `${sessionFileName(sessionId)}.todos.json`), { force: true });
+    this.setPromptSnapshot(agentId, sessionId, undefined);
     const states = this.sessionStates(agentId);
     if (states[sessionId] != null) {
-      delete states[sessionId];
-      writeJsonSync(join(dir, "index.json"), { schemaVersion: 1, sessions: states });
+      const { [sessionId]: _gone, ...rest } = states;
+      this.writeSessionStates(agentId, dir, rest);
     }
   }
 
+  /** The session's state: a copy, so changing it changes nothing until it is written back. */
   sessionState(agentId: string, sessionId: string): SessionState {
-    return this.sessionStates(agentId)[sessionId] ?? {};
+    const state = this.sessionStates(agentId)[sessionId];
+    return state != null ? structuredClone(state) : {};
   }
 
   setSessionState(agentId: string, sessionId: string, state: SessionState): void {
-    const dir = this.sessionDir(agentId, sessionId);
+    const dir = this.sessionStateDir(agentId, sessionId);
     mkdirSync(dir, { recursive: true });
-    writeJsonSync(join(dir, "index.json"), { schemaVersion: 1, sessions: { ...this.sessionStates(agentId), [sessionId]: state } });
+    this.writeSessionStates(agentId, dir, { ...this.sessionStates(agentId), [sessionId]: state });
   }
 
-  /** The agent's task threads, by their sessions' ids, in one read. */
+  /** Merges `patch` into the session's state and writes it; a key set to undefined is removed. */
+  patchSessionState(agentId: string, sessionId: string, patch: Partial<SessionState>): SessionState {
+    const dir = this.sessionStateDir(agentId, sessionId);
+    const states = this.sessionStates(agentId);
+    const state: Record<string, unknown> = { ...states[sessionId], ...patch };
+    for (const key of Object.keys(state)) if (state[key] === undefined) delete state[key];
+    mkdirSync(dir, { recursive: true });
+    this.writeSessionStates(agentId, dir, { ...states, [sessionId]: state as SessionState });
+    return structuredClone(state) as SessionState;
+  }
+
+  /** Writes the agent's session states and keeps what was written as the cache (its own objects, not the caller's). */
+  private writeSessionStates(agentId: string, dir: string, sessions: Record<string, SessionState>): void {
+    const text = JSON.stringify({ schemaVersion: 1, sessions }, null, 1);
+    writeTextSync(join(dir, "index.json"), text);
+    this.sessionStateCache.set(agentId, (JSON.parse(text) as { sessions: Record<string, SessionState> }).sessions);
+  }
+
+  /** The system prompt and tool list the session's conversation is sent, or undefined when it has none (prompt-snapshot.ts). */
+  promptSnapshot(agentId: string, sessionId: string): PromptSnapshot | undefined {
+    const key = sessionKey(agentId, sessionId);
+    let snapshot = this.promptCache.get(key);
+    if (snapshot === undefined) {
+      snapshot = readJson<PromptSnapshot | null>(this.promptFile(agentId, sessionId), null);
+      this.promptCache.set(key, snapshot);
+    }
+    return snapshot ?? undefined;
+  }
+
+  /** Keeps the session's prompt snapshot; undefined deletes it. */
+  setPromptSnapshot(agentId: string, sessionId: string, snapshot: PromptSnapshot | undefined): void {
+    const file = this.promptFile(agentId, sessionId);
+    if (snapshot == null) rmSync(file, { force: true });
+    else {
+      mkdirSync(this.sessionStateDir(agentId, sessionId), { recursive: true });
+      writeTextSync(file, JSON.stringify(snapshot));
+    }
+    this.promptCache.set(sessionKey(agentId, sessionId), snapshot ?? null);
+  }
+
+  private promptFile(agentId: string, sessionId: string): string {
+    return join(this.sessionStateDir(agentId, sessionId), `${sessionId === MAIN_SESSION ? "main" : sessionFileName(sessionId)}.prompt.json`);
+  }
+
+  /** Where a session's state is kept: its folder, or for the main session (which has none) the same place by the agent's id. */
+  private sessionStateDir(agentId: string, sessionId: string): string {
+    if (sessionId !== MAIN_SESSION) return this.sessionDir(agentId, sessionId);
+    if (!/^[\w-]+$/.test(agentId)) throw new Error(`Bad session ${agentId}/${sessionId}`);
+    return join(this.dataDir, "sessions", agentId);
+  }
+
+  /** The agent's task threads, by their sessions' ids (copies, as sessionState's). */
   taskRecords(agentId: string): Array<{ sessionId: string; task: TaskRecord }> {
-    return Object.entries(this.sessionStates(agentId)).flatMap(([sessionId, state]) => (sessionId.startsWith("task:") && isSessionId(sessionId) && state.task != null ? [{ sessionId, task: state.task }] : []));
+    return Object.entries(this.sessionStates(agentId)).flatMap(([sessionId, state]) => (sessionId.startsWith("task:") && isSessionId(sessionId) && state.task != null ? [{ sessionId, task: structuredClone(state.task) }] : []));
   }
 
-  /** The agent's subagents, by their sessions' ids, in one read. */
+  /** The agent's subagents, by their sessions' ids (copies, as sessionState's). */
   subagentRecords(agentId: string): Array<{ sessionId: string; subagent: SubagentRecord }> {
-    return Object.entries(this.sessionStates(agentId)).flatMap(([sessionId, state]) => (sessionId.startsWith("task:") && isSessionId(sessionId) && state.subagent != null ? [{ sessionId, subagent: state.subagent }] : []));
+    return Object.entries(this.sessionStates(agentId)).flatMap(([sessionId, state]) => (sessionId.startsWith("task:") && isSessionId(sessionId) && state.subagent != null ? [{ sessionId, subagent: structuredClone(state.subagent) }] : []));
   }
 
+  /** The agent's session states, read once: the store is the file's only writer, and every write keeps what it wrote. */
   private sessionStates(agentId: string): Record<string, SessionState> {
     if (!/^[\w-]+$/.test(agentId)) return {};
-    return readJson<{ sessions?: Record<string, SessionState> }>(join(this.dataDir, "sessions", agentId, "index.json"), {}).sessions ?? {};
+    let states = this.sessionStateCache.get(agentId);
+    if (states == null) {
+      states = readJson<{ sessions?: Record<string, SessionState & { prompt?: unknown }> }>(join(this.dataDir, "sessions", agentId, "index.json"), {}).sessions ?? {};
+      // A snapshot an earlier build kept here is left out (the next write drops it); snapshots have files of their own.
+      for (const state of Object.values(states) as Array<SessionState & { prompt?: unknown }>) delete state.prompt;
+      this.sessionStateCache.set(agentId, states);
+    }
+    return states;
   }
 
   // ---- visualizations ----------------------------------------------------------------

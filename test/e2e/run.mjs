@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { driveAgentBrowser, startTestSite } from "./agent-browser-step.mjs";
+import { driveReach } from "./reach-step.mjs";
 import { driveVault, startLoginSite } from "./vault-step.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -408,11 +409,22 @@ setTimeout(function () { if (document.getElementById("js").textContent === "wait
     await page.screenshot({ path: join(shots, "05-info-pane.png") });
   });
 
+  await step("reach: Settings → Reach shows WhatsApp not linked, with the notice, the recommended number picked and Link WhatsApp; no phone section, and no result choice in the automation editor", async () => {
+    await driveReach({ page, screenshot: (name) => page.screenshot({ path: join(shots, name) }) });
+  });
+
   await step("settings view renders all sections", async () => {
     await page.getByRole("button", { name: "Settings", exact: true }).click();
-    for (const section of ["Models", "Cloud computer", "Permissions", "Vault", "MCP servers", "About", "General"]) {
+    for (const section of ["Reach", "Models", "Cloud computer", "Permissions", "Vault", "MCP servers", "About", "General"]) {
       await page.getByRole("button", { name: section, exact: true }).click();
     }
+    // Usage: the mock's replies so far are counted (or, with none, it says so); 30 days reads again.
+    await page.getByRole("button", { name: "Usage", exact: true }).click();
+    await page.getByRole("heading", { name: "Usage" }).waitFor();
+    await page.locator(".usage-table, .usage-empty").first().waitFor({ timeout: 10_000 });
+    await page.getByRole("button", { name: "30 days", exact: true }).click();
+    await page.locator(".usage-table, .usage-empty").first().waitFor({ timeout: 10_000 });
+    await page.getByRole("button", { name: "General", exact: true }).click();
     await page.getByRole("heading", { name: "General" }).waitFor();
     await page.getByRole("button", { name: "Dark" }).click();
     await page.screenshot({ path: join(shots, "06-settings-dark.png") });
@@ -485,6 +497,8 @@ setTimeout(function () { if (document.getElementById("js").textContent === "wait
         response.writeHead(200, { "content-type": "text/event-stream" });
         response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `fake says: ${last}` } }] })}\n\n`);
         response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`);
+        // 45% of the 200,000-token window set below, so the context meter shows (and no compaction starts).
+        response.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 90_000, completion_tokens: 5 } })}\n\n`);
         response.end("data: [DONE]\n\n");
       });
     });
@@ -493,18 +507,42 @@ setTimeout(function () { if (document.getElementById("js").textContent === "wait
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       await page.getByRole("button", { name: "Models", exact: true }).click();
       for (const card of ["xAI", "OpenAI", "Anthropic", "Claude Code", "Custom endpoint"]) await page.getByRole("region", { name: card, exact: true }).waitFor({ timeout: 10_000 });
+      // The helper model defaults to each bot's own model.
+      await page.waitForFunction(() => document.querySelector('select[aria-label="Helper model"]')?.selectedOptions[0]?.textContent === "Same as each bot", null, { timeout: 10_000 });
+      // There is no fallback model until one is picked.
+      await page.waitForFunction(() => document.querySelector('select[aria-label="Fallback model"]')?.selectedOptions[0]?.textContent === "None", null, { timeout: 10_000 });
       await page.getByRole("radio", { name: "ChatGPT plan" }).click();
       await page.getByRole("button", { name: "Continue with ChatGPT" }).waitFor({ timeout: 10_000 });
       await page.screenshot({ path: join(shots, "09-models.png") });
       await page.getByRole("radio", { name: "API key" }).click();
       await page.getByLabel("Custom base URL").fill(`http://127.0.0.1:${server.address().port}/v1`);
       await page.getByRole("region", { name: "Custom endpoint" }).getByRole("button", { name: "Save", exact: true }).click();
-      await page.locator('option[value="custom:fake-model"]').waitFor({ state: "attached", timeout: 15_000 });
+      await page.getByLabel("Default model").locator('option[value="custom:fake-model"]').waitFor({ state: "attached", timeout: 15_000 });
       await page.getByLabel("Default model").selectOption("custom:fake-model");
+      // The endpoint's context window, which the box sizes its conversations to.
+      const windowField = page.getByLabel("Context window (tokens)");
+      const saveWindow = windowField.locator("xpath=..").getByRole("button", { name: "Save", exact: true });
+      // Only digits, with or without thousands separators, from 16,000 to 10,000,000.
+      for (const typed of ["1e5", "0x4000", "8,000"]) {
+        await windowField.fill(typed);
+        await saveWindow.click();
+        await page.getByRole("region", { name: "Custom endpoint" }).getByText("Enter a whole number of tokens between 16,000 and 10,000,000.").waitFor({ timeout: 10_000 });
+      }
+      await windowField.fill("200000");
+      await saveWindow.click();
+      // Saved, it shows with its thousands separators.
+      await page.waitForFunction(() => document.querySelector('input[aria-label="Context window (tokens)"]')?.value === "200,000", null, { timeout: 10_000 });
       await page.getByRole("button", { name: "Back", exact: true }).click();
       await page.getByText("fake-model · Custom endpoint").first().waitFor({ timeout: 10_000 });
       await send("hello custom");
       await page.getByLabel("Conversation with Wisp").getByText("fake says: hello custom").waitFor({ timeout: 20_000 });
+      // The endpoint said the request read 90,000 tokens: the meter under the message box shows 45% of the window.
+      const meter = page.getByRole("meter", { name: "Context used" });
+      await meter.waitFor({ timeout: 10_000 });
+      assert.equal(await meter.getAttribute("title"), "Context: 45% of 200,000 tokens. Earlier messages are summarised automatically.");
+      // Its percentage is written beside it.
+      await page.locator(".composer__context-label").getByText("Context 45%", { exact: true }).waitFor({ timeout: 10_000 });
+      await page.screenshot({ path: join(shots, "09b-context-meter.png") });
       // Back to the mock for the remaining steps.
       await page.getByRole("button", { name: "Settings", exact: true }).click();
       await page.getByRole("button", { name: "Models", exact: true }).click();
@@ -518,6 +556,8 @@ setTimeout(function () { if (document.getElementById("js").textContent === "wait
   await step("agent settings: model picker and This PC / Cloud computer choice", async () => {
     await page.getByRole("button", { name: "Edit agent" }).first().click();
     await page.getByRole("dialog", { name: /Edit Wisp/ }).waitFor({ timeout: 10_000 });
+    // The bot's fallback model starts as the app's.
+    await page.waitForFunction(() => document.querySelector('dialog select[aria-label="Fallback model"]')?.selectedOptions[0]?.textContent === "App default", null, { timeout: 10_000 });
     await page.getByRole("radio", { name: "Cloud computer" }).click();
     await page.getByText("The cloud computer isn’t set up yet.").waitFor({ timeout: 5_000 });
     await page.screenshot({ path: join(shots, "10-agent-dialog.png") });
@@ -529,6 +569,7 @@ setTimeout(function () { if (document.getElementById("js").textContent === "wait
     const settings = JSON.parse(readFileSync(join(userData, "settings.json"), "utf8"));
     if (settings.models.defaultModel.provider !== "mock") throw new Error("default model not persisted");
     if (settings.models.customBaseUrl.length === 0) throw new Error("custom endpoint not persisted");
+    if (settings.models.customContextWindow !== 200_000) throw new Error("custom endpoint's context window not persisted");
     if (settings.theme !== "dark") throw new Error("theme not persisted");
     const blobs = readdirSync(join(userData, "ui-state"));
     if (!blobs.some((name) => name.endsWith(".blob"))) throw new Error("no client persistence blobs");
@@ -747,6 +788,45 @@ setTimeout(function () { if (document.getElementById("js").textContent === "wait
     const wisp = JSON.parse(readFileSync(join(userData, "box", "agents.json"), "utf8")).agents.find((agent) => agent.name === "Wisp");
     const children = readdirSync(join(userData, "box", "sessions", wisp.id)).filter((name) => /^task~subagent-[0-9a-f-]+~main\.jsonl$/.test(name));
     if (children.length !== 1) throw new Error(`expected one subagent session, found ${children.join(", ")}`);
+  });
+
+  await step("compact: /compact summarises the chat on request; its divider opens to the summary", async () => {
+    // Scout's own chat, which is short: the mock writes the summary by echoing the whole request word by word.
+    await page.locator(".agent-row").filter({ has: page.locator(".agent-row__name", { hasText: /^Scout$/ }) }).click();
+    await page.getByRole("heading", { name: "Scout", level: 1 }).waitFor({ timeout: 10_000 });
+    const chat = page.getByLabel("Conversation with Scout");
+    const box = page.getByRole("textbox", { name: /Message Scout/ });
+    const say = async (text) => {
+      await box.fill(text);
+      await box.press("Enter");
+    };
+    for (const text of ["first message", "second message"]) {
+      await say(text);
+      await chat.getByText(`Mock model here. You said: "${text}"`, { exact: false }).waitFor({ timeout: 20_000 });
+    }
+    // /compact is refused while the agent works, so wait for it to finish.
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ state: "hidden", timeout: 20_000 });
+    await say("/compact");
+    const divider = chat.getByRole("button", { name: "Earlier messages summarised" });
+    await divider.waitFor({ timeout: 30_000 });
+    if ((await box.inputValue()) !== "") throw new Error("/compact was left in the message box");
+    if ((await chat.getByText("/compact", { exact: true }).count()) !== 0) throw new Error("/compact was sent as a message");
+    await divider.click();
+    // The mock model writes the summary as it answers anything.
+    await chat.locator(".compaction-summary").getByText("Mock model here.", { exact: false }).first().waitFor({ timeout: 5_000 });
+    await page.screenshot({ path: join(shots, "14-compacted.png") });
+    // Again with nothing said since: nothing new, said as information, gone once the user types.
+    await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ state: "hidden", timeout: 30_000 });
+    await say("/compact");
+    const info = page.locator(".composer__error--info").getByText("Nothing new to compact.", { exact: true });
+    await info.waitFor({ timeout: 10_000 });
+    if ((await chat.getByRole("button", { name: "Earlier messages summarised" }).count()) !== 1) throw new Error("expected one summary divider");
+    await box.fill("a");
+    await info.waitFor({ state: "hidden", timeout: 5_000 });
+    await box.fill("");
+    // The chat goes on from the summary.
+    await say("after compacting");
+    await chat.getByText(`Mock model here. You said: "after compacting"`, { exact: false }).waitFor({ timeout: 20_000 });
   });
 } catch {
   if (page != null) await page.screenshot({ path: join(shots, "failure.png") }).catch(() => undefined);

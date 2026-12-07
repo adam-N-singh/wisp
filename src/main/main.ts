@@ -1,4 +1,5 @@
 // Electron main process: the app's composition root.
+import { randomBytes } from "node:crypto";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { app, BrowserWindow, clipboard, desktopCapturer, dialog, globalShortcut, ipcMain, nativeTheme, net, protocol, safeStorage, screen, session, shell } from "electron";
@@ -11,7 +12,7 @@ import { type BoxLocationState, type BoxModelConfig, boxHostEdge, coordinatorCon
 import type { PermissionAsk } from "../shared/gateway-protocol";
 import { pageFileName } from "../shared/pages";
 import { vaultItemLabel } from "../shared/vault";
-import { type AgentSummary, type ChatGptStatus, type ClaudeCodeStatus, type CloudSettings, type KeyedProvider, type ModelSettings, OPENAI_BASE_URL } from "../shared/model";
+import { type AgentSummary, type ChatGptStatus, type ClaudeCodeStatus, type CloudSettings, type KeyedProvider, type ModelSettings, CUSTOM_CONTEXT_WINDOW_MIN, OPENAI_BASE_URL } from "../shared/model";
 import { LOCAL_PERMISSIONS } from "../local-exec/policy";
 import { agentWorkspace } from "../local-exec/workspace";
 import { AgentBrowsers } from "./agent-browser";
@@ -184,10 +185,18 @@ async function main(): Promise<void> {
   };
   const NOT_CHECKED: ClaudeCodeStatus = { executable: null, installed: false, version: null, signedIn: false, authMethod: null, checkedAt: 0 };
 
+  /** The custom endpoint's context window; one saved below today's floor counts as not set. */
+  const customContextWindow = (): number | null => {
+    const tokens = settings.get().models.customContextWindow;
+    return tokens != null && tokens >= CUSTOM_CONTEXT_WINDOW_MIN ? tokens : null;
+  };
+
   const modelSettings = (): ModelSettings => {
     const prefs = settings.get().models;
     return {
       defaultModel: prefs.defaultModel,
+      helperModel: prefs.helperModel,
+      fallbackModel: prefs.fallbackModel,
       reasoningEffort: prefs.reasoningEffort,
       temperature: prefs.temperature,
       webSearch: prefs.webSearch,
@@ -196,6 +205,7 @@ async function main(): Promise<void> {
       openai: { auth: prefs.openaiAuth, hasApiKey: secrets.has("openai-api-key"), chatgpt: remoteBox != null ? boxChatGpt() : chatgpt.status() },
       anthropic: { hasApiKey: secrets.has("anthropic-api-key") },
       custom: { baseUrl: prefs.customBaseUrl, hasApiKey: secrets.has("custom-api-key") },
+      customContextWindow: customContextWindow(),
       // A remote box runs its own Claude Code, signed in on the server.
       claudeCode: remoteBox != null ? (remoteBox.status?.claudeCode ?? NOT_CHECKED) : claudeCode,
       boxLocation: remoteBox != null ? "remote" : "local",
@@ -221,6 +231,8 @@ async function main(): Promise<void> {
     const anthropicKey = key("anthropic");
     return {
       defaultModel: prefs.defaultModel,
+      helperModel: prefs.helperModel,
+      fallbackModel: prefs.fallbackModel,
       reasoningEffort: prefs.reasoningEffort,
       temperature: prefs.temperature,
       xai: xaiKey != null ? { baseUrl: prefs.xaiBaseUrl, apiKey: xaiKey } : null,
@@ -230,6 +242,7 @@ async function main(): Promise<void> {
       claudeCode: remoteBox == null && claudeCode.installed && claudeCode.executable != null ? { executable: claudeCode.executable } : null,
       webSearch: prefs.webSearch,
       xSearch: prefs.xSearch,
+      ...(customContextWindow() != null && prefs.customBaseUrl.length > 0 ? { contextWindows: { "custom:*": customContextWindow()! } } : {}),
     };
   };
 
@@ -276,6 +289,28 @@ async function main(): Promise<void> {
     return apiKey != null ? { apiKey, ...settings.get().cloud } : null;
   };
 
+  // The key that seals the phone channel's files on the box on this PC: made once, kept in the secret
+  // store, and never sent to a box server. None when the store can't keep it past this session (the
+  // channel's files are then plain, mode 0o600), or when the saved one can't be read here (sealed files
+  // then show an error rather than being written over).
+  let channelsKeyMemo: Promise<string | undefined> | null = null;
+  const channelsKey = () =>
+    (channelsKeyMemo ??= (async () => {
+      try {
+        if (!secrets.persistent()) return undefined;
+        if (secrets.has("channels-key")) {
+          const saved = secrets.get("channels-key");
+          return saved != null && Buffer.from(saved, "base64").length === 32 ? saved : undefined;
+        }
+        const made = randomBytes(32).toString("base64");
+        await secrets.set("channels-key", made);
+        return made;
+      } catch {
+        console.error("the phone channel key could not be kept; the channel's files stay unsealed this session");
+        return undefined;
+      }
+    })());
+
   const configureBox = async () => {
     if (remoteBox != null) {
       // The box saves what it gets, so it keeps running on these settings while this PC is off.
@@ -284,7 +319,8 @@ async function main(): Promise<void> {
     }
     if (!processes.boxReady || processes.boxControl == null) return;
     try {
-      await processes.boxControl.configure({ models: await boxModels(), workspaceRoot, cloud: boxCloud() });
+      const key = await channelsKey();
+      await processes.boxControl.configure({ models: await boxModels(), workspaceRoot, cloud: boxCloud(), ...(key != null ? { channelsKey: key } : {}) });
     } catch (error) {
       console.error("box configure failed", error);
     }
@@ -664,12 +700,15 @@ async function main(): Promise<void> {
           models: {
             ...prefs,
             ...(patch.defaultModel != null ? { defaultModel: patch.defaultModel } : {}),
+            ...(patch.helperModel !== undefined ? { helperModel: patch.helperModel } : {}),
+            ...(patch.fallbackModel !== undefined ? { fallbackModel: patch.fallbackModel } : {}),
             ...(patch.reasoningEffort != null ? { reasoningEffort: patch.reasoningEffort } : {}),
             ...(patch.temperature !== undefined ? { temperature: patch.temperature } : {}),
             ...(patch.webSearch != null ? { webSearch: patch.webSearch } : {}),
             ...(patch.xSearch != null ? { xSearch: patch.xSearch } : {}),
             ...(patch.xaiBaseUrl != null ? { xaiBaseUrl: patch.xaiBaseUrl } : {}),
             ...(patch.customBaseUrl != null ? { customBaseUrl: patch.customBaseUrl } : {}),
+            ...(patch.customContextWindow !== undefined ? { customContextWindow: patch.customContextWindow } : {}),
             ...(patch.openaiAuth != null ? { openaiAuth: patch.openaiAuth } : {}),
             ...(patch.claudeCodeExecutable !== undefined ? { claudeCodeExecutable: patch.claudeCodeExecutable } : {}),
           },

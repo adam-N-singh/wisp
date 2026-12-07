@@ -25,6 +25,9 @@ const where = "Settings → Models";
 export function resolveModel(config: BoxModelConfig | null, requested: ModelRef, deps: ResolveDeps): Resolution {
   const ref: ModelRef = { provider: requested.provider, model: requested.model.trim() || DEFAULT_MODELS[requested.provider] };
   const effort = config?.reasoningEffort ?? "default";
+  // The adapters add the provider's own search tools (responses.ts, anthropic.ts) outside the prompt
+  // snapshot, so turning web search on or off changes the tool prefix once without a new snapshot
+  // to record it.
   const webSearch = config?.webSearch !== false;
   switch (ref.provider) {
     case "mock":

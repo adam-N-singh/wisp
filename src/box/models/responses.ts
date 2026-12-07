@@ -16,7 +16,8 @@
 // call_id starts with "xs_") and its sources as `url_citation` annotations on the
 // reply; both are replayed with the step like reasoning.
 import type { ReplayState, WebSource } from "../../shared/model";
-import { type ConvItem, mergeSources, type ModelRequest, ModelError, readErrorBody, refusedSearch, type ResolvedModel, sseData, type StreamEvent, toDataUrl, type ToolCall, type ToolSpec } from "./types";
+import { parseRetryAfter } from "./errors";
+import { type ConvItem, mergeSources, type ModelRequest, ModelError, PROGRESS, readErrorBody, refusedSearch, type ResolvedModel, sseData, type StreamEvent, toDataUrl, type ToolCall, type ToolSpec } from "./types";
 
 type Model = Extract<ResolvedModel, { kind: "responses" }>;
 type Flavor = "openai" | "xai";
@@ -155,6 +156,8 @@ export async function* streamResponses(model: Model, request: ModelRequest): Asy
   if (flavor === "openai" && search.length > 0) include.push(SOURCES_INCLUDE);
   if (include.length > 0) body.include = include;
   if (flavor === "xai" && model.temperature != null) body.temperature = model.temperature;
+  // The ChatGPT plan route forbids it (see the top of this file).
+  if (request.maxOutputTokens != null && !plan) body.max_output_tokens = request.maxOutputTokens;
 
   const provider = flavor === "xai" ? "xAI" : plan ? "ChatGPT plan" : "OpenAI";
   const { response, searchRefusal } = await postWithFallbacks(model, body, request.signal, provider, () => input(false));
@@ -172,28 +175,31 @@ export async function* streamResponses(model: Model, request: ModelRequest): Asy
   /** xAI lists every page its search consulted on the response itself. */
   let consulted: string[] = [];
   for await (const data of sseData(response.body!, request.signal)) {
+    // What this event becomes. One that becomes nothing else (a tool call's arguments as they stream,
+    // reasoning without a summary, response.created, a keep-alive) is progress for the watchdog.
+    const out: StreamEvent[] = [];
     let event: any;
     try {
       event = JSON.parse(data);
     } catch {
-      continue;
+      event = {};
     }
     switch (event.type) {
       case "response.output_text.delta":
-        if (typeof event.delta === "string" && event.delta.length > 0) yield { type: "text", delta: event.delta };
+        if (typeof event.delta === "string" && event.delta.length > 0) out.push({ type: "text", delta: event.delta });
         break;
       case "response.reasoning_summary_text.delta":
         if (typeof event.delta === "string" && event.delta.length > 0) {
           sawSummary = true;
-          yield { type: "reasoning", delta: event.delta };
+          out.push({ type: "reasoning", delta: event.delta });
         }
         break;
       case "response.reasoning_summary_part.done":
-        if (sawSummary) yield { type: "reasoning", delta: "\n\n" };
+        if (sawSummary) out.push({ type: "reasoning", delta: "\n\n" });
         break;
       case "response.output_item.added": {
         const found = searchActivity(event.item);
-        if (found != null) yield { type: "search", ...found };
+        if (found != null) out.push({ type: "search", ...found });
         break;
       }
       case "response.output_item.done":
@@ -201,7 +207,7 @@ export async function* streamResponses(model: Model, request: ModelRequest): Asy
           outputs.set(Number(event.output_index ?? outputs.size), event.item);
           // OpenAI fills in the query only when the call is done.
           const found = searchActivity(event.item);
-          if (found?.query != null) yield { type: "search", ...found };
+          if (found?.query != null) out.push({ type: "search", ...found });
         }
         break;
       case "response.completed":
@@ -211,7 +217,7 @@ export async function* streamResponses(model: Model, request: ModelRequest): Asy
         if (Array.isArray(done.output)) done.output.forEach((item: Record<string, unknown>, index: number) => outputs.has(index) || outputs.set(index, item));
         if (Array.isArray(done.citations)) consulted = done.citations.filter((url: unknown): url is string => typeof url === "string");
         const usage = done.usage;
-        if (usage != null) yield { type: "usage", inputTokens: usage.input_tokens ?? 0, outputTokens: usage.output_tokens ?? 0, cachedTokens: usage.input_tokens_details?.cached_tokens ?? 0 };
+        if (usage != null) out.push({ type: "usage", inputTokens: usage.input_tokens ?? 0, outputTokens: usage.output_tokens ?? 0, cachedTokens: usage.input_tokens_details?.cached_tokens ?? 0 });
         if (event.type === "response.incomplete") {
           finishReason = "length";
           detail = done.incomplete_details?.reason;
@@ -225,6 +231,8 @@ export async function* streamResponses(model: Model, request: ModelRequest): Asy
       case "error":
         throw new ModelError(statusForCode(event.code), String(event.message ?? "The response stream failed."), event.code ?? null, provider);
     }
+    if (out.length === 0) yield PROGRESS;
+    else yield* out;
   }
   if (request.signal.aborted) return;
   // A response only counts once `response.completed` (or `.incomplete`) arrives.
@@ -379,7 +387,7 @@ async function postWithFallbacks(
         continue;
       }
     }
-    throw new ModelError(response.status, error.message.slice(0, 2000), error.code, provider);
+    throw new ModelError(response.status, error.message.slice(0, 2000), error.code, provider, parseRetryAfter(response.headers.get("retry-after"), Date.now()));
   }
   throw new ModelError(400, "The request was rejected after retrying without optional fields.", null, provider);
 }
@@ -397,7 +405,7 @@ export async function listResponsesModels(model: Model): Promise<Array<{ id: str
   const response = await fetch(`${model.baseUrl.replace(/\/+$/, "")}/models`, { headers: { authorization: `Bearer ${token}` } });
   if (!response.ok) {
     const error = await readErrorBody(response);
-    throw new ModelError(response.status, error.message, error.code, model.auth.type === "chatgpt" ? "ChatGPT plan" : "OpenAI");
+    throw new ModelError(response.status, error.message, error.code, model.auth.type === "chatgpt" ? "ChatGPT plan" : "OpenAI", parseRetryAfter(response.headers.get("retry-after"), Date.now()));
   }
   const json = (await response.json()) as { data?: Array<{ id: string }>; models?: Array<{ slug: string; display_name?: string; visibility?: string }> };
   // The plan route answers {models: [{slug, display_name, visibility}]}; keep the

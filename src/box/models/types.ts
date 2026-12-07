@@ -46,6 +46,11 @@ export interface ModelRequest {
   items: ConvItem[];
   tools: ToolSpec[];
   signal: AbortSignal;
+  /**
+   * The most output tokens to ask for, where the provider's request takes a limit. A model step never
+   * sets it (its request bytes stay as they were); the helper's calls do.
+   */
+  maxOutputTokens?: number;
 }
 
 export type StreamEvent =
@@ -61,7 +66,16 @@ export type StreamEvent =
   /** Something the user should know about this request, shown as an info notice. */
   | { type: "notice"; text: string }
   /** finishReason: stop | tool_calls | length | refusal | pause_turn (continue the same turn) | … */
-  | { type: "done"; finishReason: string; detail?: string };
+  | { type: "done"; finishReason: string; detail?: string }
+  /**
+   * The provider sent something the adapter turns into no other event (a tool call's arguments as
+   * they stream, reasoning with nothing to show, a keep-alive). It only tells the watchdog that the
+   * stream is alive: consumers ignore it, and it writes nothing.
+   */
+  | { type: "progress" };
+
+/** The progress event: it carries nothing, so one object serves. */
+export const PROGRESS: StreamEvent = Object.freeze({ type: "progress" as const });
 
 export class ModelError extends Error {
   constructor(
@@ -70,6 +84,8 @@ export class ModelError extends Error {
     /** Provider error code when there is one, e.g. subscription_sharing_usage_limit_exceeded. */
     readonly code: string | null = null,
     readonly provider: string = "model",
+    /** How long the provider's Retry-After header asked us to wait, when it sent one. */
+    readonly retryAfterMs: number | null = null,
   ) {
     super(`${provider} request failed (${status}${code ? ` ${code}` : ""}): ${body}`);
     this.name = "ModelError";
@@ -125,7 +141,7 @@ export function toDataUrl(image: ImagePart): string {
   return `data:${image.mime};base64,${image.base64}`;
 }
 
-/** Yields the `data:` payload of each Server-Sent Events block. */
+/** Yields the `data:` payload of each Server-Sent Events block: "" for a block without one (a keep-alive comment). */
 export async function* sseData(body: ReadableStream<Uint8Array>, signal: AbortSignal): AsyncGenerator<string> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -144,7 +160,7 @@ export async function* sseData(body: ReadableStream<Uint8Array>, signal: AbortSi
           .filter((line) => line.startsWith("data:"))
           .map((line) => line.slice(5).trimStart())
           .join("\n");
-        if (data.length > 0) yield data;
+        yield data;
       }
     }
   } finally {

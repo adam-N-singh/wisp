@@ -40,14 +40,17 @@
   },
   "devDependencies": {
     "@types/node": "24.10.1",
+    "@types/qrcode": "1.5.6",
     "@types/react": "19.2.2",
     "@types/react-dom": "19.2.2",
     "@types/ws": "8.18.1",
     "@vitejs/plugin-react": "6.0.1",
+    "baileys": "7.0.2",
     "electron": "44.7.2",
     "electron-builder": "26.0.12",
     "esbuild": "0.28.2",
     "playwright": "1.56.1",
+    "qrcode": "1.5.4",
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "tree-sitter-bash": "0.25.0",
@@ -62,10 +65,13 @@
     },
     "files": [
       "dist/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/sharp/**",
+      "!node_modules/@img/**"
     ],
     "asarUnpack": [
-      "dist/wasm/**"
+      "dist/wasm/**",
+      "dist/whatsapp-worker/**"
     ],
     "win": {
       "target": "nsis",
