@@ -13,7 +13,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { BoxCloudConfig, BoxConfig, BoxModelConfig, BoxServerStatus } from "../shared/edges";
-import { type ClaudeCodeStatus, DEFAULT_MODELS, DEFAULT_XAI_BASE_URL, type ModelRef, OPENAI_BASE_URL, PROVIDER_IDS, parseModelRef, type ReasoningEffort } from "../shared/model";
+import { type ClaudeCodeStatus, CUSTOM_CONTEXT_WINDOW_MIN, DEFAULT_MODELS, DEFAULT_XAI_BASE_URL, type ModelRef, OPENAI_BASE_URL, PROVIDER_IDS, parseModelRef, type ReasoningEffort } from "../shared/model";
 
 export const DEFAULT_PORT = 8787;
 
@@ -238,6 +238,8 @@ export function effectiveConfig(input: EffectiveInput): { config: BoxConfig; pro
   else if (chatgpt != null) [openai, openaiSource] = [chatgpt, "server"];
 
   const claudeCode = input.claudeCode.installed && input.claudeCode.executable != null ? { executable: input.claudeCode.executable } : null;
+  // A window pushed below today's floor (by an older app) counts as not set, as the app counts its own.
+  const windows = Object.entries(app?.contextWindows ?? {}).filter(([, tokens]) => tokens >= CUSTOM_CONTEXT_WINDOW_MIN);
   const connected: ModelRef | null =
     xai != null ? { provider: "xai", model: DEFAULT_MODELS.xai }
     : openai != null ? { provider: "openai", model: DEFAULT_MODELS.openai }
@@ -258,6 +260,10 @@ export function effectiveConfig(input: EffectiveInput): { config: BoxConfig; pro
         claudeCode,
         webSearch: app?.webSearch ?? operator.webSearch ?? true,
         xSearch: app?.xSearch ?? operator.xSearch ?? true,
+        // The operator can't set these: they are the app's choices, or none.
+        helperModel: app?.helperModel ?? null,
+        fallbackModel: app?.fallbackModel ?? null,
+        ...(windows.length > 0 ? { contextWindows: Object.fromEntries(windows) } : {}),
       },
       workspaceRoot: input.workspaceRoot,
       cloud,

@@ -11,6 +11,10 @@ import { writeFileAtomic } from "./atomic-write";
 
 export interface ModelPrefs {
   defaultModel: ModelRef;
+  /** The model for summaries and other background work; null: each bot's own model. */
+  helperModel: ModelRef | null;
+  /** The model that answers for the rest of a turn when a bot's own model can't; null: none. */
+  fallbackModel: ModelRef | null;
   reasoningEffort: ReasoningEffort;
   temperature: number | null;
   /** Let xAI, OpenAI and Anthropic models use their own web search. */
@@ -20,6 +24,8 @@ export interface ModelPrefs {
   xaiBaseUrl: string;
   /** Empty until the user sets up a custom OpenAI-compatible endpoint. */
   customBaseUrl: string;
+  /** The custom endpoint's context window in tokens; null: unknown (128,000). */
+  customContextWindow: number | null;
   openaiAuth: "api-key" | "chatgpt";
   /** Overrides the detected Claude Code executable. */
   claudeCodeExecutable: string | null;
@@ -63,12 +69,15 @@ export interface Settings {
 
 const DEFAULT_MODEL_PREFS: ModelPrefs = {
   defaultModel: { provider: "xai", model: DEFAULT_MODELS.xai },
+  helperModel: null,
+  fallbackModel: null,
   reasoningEffort: "default",
   temperature: null,
   webSearch: true,
   xSearch: true,
   xaiBaseUrl: DEFAULT_XAI_BASE_URL,
   customBaseUrl: "",
+  customContextWindow: null,
   openaiAuth: "api-key",
   claudeCodeExecutable: null,
   chatgpt: { clientId: null, hostId: null, email: null, sub: null, welcomeSeen: false },

@@ -7,7 +7,8 @@
 
 FROM node:24-bookworm-slim AS build
 WORKDIR /src
-COPY package.json package-lock.json ./
+# .npmrc sets engine-strict, so npm ci refuses a Node.js older than package.json's "engines".
+COPY package.json package-lock.json .npmrc ./
 # Only the bundler runs here: skip install scripts (Electron's binary download, native addons).
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY tsconfig.json ./
@@ -33,8 +34,12 @@ RUN if [ "$CLAUDE_CODE" = "1" ]; then \
       && npm cache clean --force; \
     fi
 WORKDIR /app
+# Each bundle carries its dependencies, so there is no node_modules under /app. The box server runs the
+# WhatsApp worker from dist/whatsapp-worker/main.mjs beside it; Baileys' optional media libraries
+# (sharp, jimp, audio-decode, link-preview-js) are left out of that bundle and never loaded.
 COPY --from=build /src/dist/box-server ./dist/box-server
 COPY --from=build /src/dist/claude-bridge ./dist/claude-bridge
+COPY --from=build /src/dist/whatsapp-worker ./dist/whatsapp-worker
 RUN mkdir -p /data && chown node:node /data
 VOLUME /data
 USER node

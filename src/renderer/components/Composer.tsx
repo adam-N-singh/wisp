@@ -15,6 +15,7 @@
 // with its own draft and reply (store/transcripts.ts' composer slot).
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { type AgentSummary, CHATGPT_USAGE_URL, isSessionRunning, MAIN_SESSION, type Skill, usesChatGptPlan } from "../../shared/model";
+import { COMPACT_BUSY, compactInfo } from "../../shared/compact";
 import type { StagedAttachment } from "../../shared/edges";
 import { desktop, gateway, main } from "../bridge";
 import { isModKey, MOD_LABEL, shortcutKey } from "../shortcuts";
@@ -81,6 +82,8 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
   const [text, setText] = useState(() => drafts.get(slot) ?? "");
   const [attachments, setAttachments] = useState<StagedAttachment[]>([]);
   const [error, setError] = useState<string | null>(null);
+  /** What /compact says when there's nothing to do: not an error, gone when the user next types. */
+  const [info, setInfo] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
@@ -102,6 +105,10 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
   const voiceSession = useRef(0);
   const textNow = useRef(text);
   textNow.current = text;
+  const slotNow = useRef(slot);
+  slotNow.current = slot;
+  /** Stop was pressed while a /compact ran: its "nothing compacted" goes unsaid. */
+  const stoppedCompacting = useRef(false);
   // A group chat has no skills of its own: its "@" menu lists its members instead.
   const query = agent.isGroup ? null : slashQuery(text);
   const matches = query == null || menuDismissed ? [] : skillMatches(agentSkills ?? [], query, MENU_ROWS);
@@ -122,10 +129,17 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
     setText(drafts.get(slot) ?? "");
     setAttachments([]);
     setError(null);
+    setInfo(null);
     setMenuDismissed(false);
     input.current?.focus();
     void loadSkills(agent.id);
   }, [slot]);
+
+  // "Wait until the agent has finished." goes once the turn has.
+  const running = isSessionRunning(agent, sessionId);
+  useEffect(() => {
+    if (!running) setInfo((current) => (current === COMPACT_BUSY ? null : current));
+  }, [running]);
 
   useEffect(() => {
     const element = input.current;
@@ -158,9 +172,33 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
     }
   };
 
+  /** "/compact": the conversation is summarised now, instead of the text going to the agent. */
+  const compact = async () => {
+    const mine = slot;
+    setError(null);
+    setInfo(null);
+    setText("");
+    drafts.delete(slot);
+    setMenuDismissed(false);
+    stoppedCompacting.current = false;
+    try {
+      const result = await gateway.compactConversation({ agentId: agent.id, ...(inChat ? {} : { sessionId }) });
+      if (result.compacted || stoppedCompacting.current || slotNow.current !== mine) return;
+      const said = compactInfo(result.reason);
+      if (said != null) setInfo(said);
+    } catch (cause) {
+      if (slotNow.current !== mine) return;
+      if (textNow.current.length === 0) edit("/compact");
+      // Asked during a turn: it's said plainly, not as a failure.
+      if (cause instanceof Error && cause.message.startsWith("compact.busy")) setInfo(COMPACT_BUSY);
+      else setError(errorText(cause));
+    }
+  };
+
   const send = () => {
     const prompt = text.trim();
     if (prompt.length === 0 && attachments.length === 0) return;
+    if (prompt === "/compact" && attachments.length === 0) return void compact();
     deliverMessage(
       agent.id,
       prompt,
@@ -184,6 +222,7 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
     setCaret(at);
     drafts.set(slot, value);
     setMenuIndex(0);
+    setInfo(null);
     if (!value.startsWith("/") && !(agent.isGroup && MENTION_AT_CARET.test(value.slice(0, at)))) setMenuDismissed(false);
   };
 
@@ -417,7 +456,7 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
           ))}
         </div>
       ) : null}
-      {error != null ? <div className="composer__error">{error}</div> : null}
+      {error != null ? <div className="composer__error">{error}</div> : info != null ? <div className="composer__error composer__error--info" role="status">{info}</div> : null}
       {reply != null ? (
         <div className="composer__reply">
           <Icon name="reply" size={14} />
@@ -645,7 +684,16 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
             <Icon name="mic" />
           </button>
           {isSessionRunning(agent, sessionId) && text.trim().length === 0 && attachments.length === 0 ? (
-            <button type="button" className="send-button send-button--stop" aria-label="Stop" title="Stop" onClick={() => void gateway.stopAgentRun({ id: agent.id, ...(inChat ? {} : { sessionId }) })}>
+            <button
+              type="button"
+              className="send-button send-button--stop"
+              aria-label="Stop"
+              title="Stop"
+              onClick={() => {
+                stoppedCompacting.current = true;
+                void gateway.stopAgentRun({ id: agent.id, ...(inChat ? {} : { sessionId }) });
+              }}
+            >
               <Icon name="stop" />
             </button>
           ) : (
@@ -675,7 +723,25 @@ export function Composer({ agent, sessionId = MAIN_SESSION, awaitingQuestion }: 
           </>
         ) : null}
       </div>
+      {inChat && !agent.isGroup && model.provider !== "claude-code" && agent.contextUse != null ? <ContextMeter use={agent.contextUse} /> : null}
     </form>
+  );
+}
+
+/** How full the model's context was at the chat's last request: a thin bar under the composer, from 40%, with its percentage beside it. */
+function ContextMeter({ use }: { use: NonNullable<AgentSummary["contextUse"]> }) {
+  const percent = Math.min(100, Math.round((use.tokens / use.window) * 100));
+  if (use.window <= 0 || percent < 40) return null;
+  const title = `Context: ${percent}% of ${use.window.toLocaleString("en-US")} tokens. Earlier messages are summarised automatically.`;
+  return (
+    <div className="composer__context-row" title={title}>
+      <div className="composer__context" role="meter" aria-label="Context used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-valuetext={title} title={title}>
+        <div className="composer__context-fill" style={{ width: `${percent}%` }} />
+      </div>
+      <span className="composer__context-label" aria-hidden="true">
+        Context {percent}%
+      </span>
+    </div>
   );
 }
 

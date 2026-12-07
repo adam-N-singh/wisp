@@ -10,7 +10,7 @@ import { readSlice, sliceKey, writeSlice } from "./slices";
 import { Store } from "./store";
 import { openTranscript } from "./transcripts";
 
-export type SettingsSection = "general" | "box" | "model" | "cloud" | "permissions" | "vault" | "mcp" | "about";
+export type SettingsSection = "general" | "box" | "reach" | "model" | "cloud" | "permissions" | "vault" | "mcp" | "usage" | "about";
 
 /**
  * Connect Apps' front page: the apps (with marketplaces' plugins), their skills, the marketplaces

@@ -21,7 +21,7 @@ const servers: Server[] = [];
 after(() => servers.forEach((server) => server.close()));
 
 /** A local server answering each request with the next scripted response. */
-async function fakeServer(responses: Array<(request: Recorded) => { status?: number; type?: string; body: string }>): Promise<{ baseUrl: string; requests: Recorded[] }> {
+async function fakeServer(responses: Array<(request: Recorded) => { status?: number; type?: string; headers?: Record<string, string>; body: string }>): Promise<{ baseUrl: string; requests: Recorded[] }> {
   const requests: Recorded[] = [];
   const server = createServer((request, response) => {
     let raw = "";
@@ -30,7 +30,7 @@ async function fakeServer(responses: Array<(request: Recorded) => { status?: num
       const recorded: Recorded = { method: request.method ?? "", url: request.url ?? "", headers: request.headers, body: raw.length > 0 ? JSON.parse(raw) : null };
       requests.push(recorded);
       const next = responses[Math.min(requests.length - 1, responses.length - 1)](recorded);
-      response.writeHead(next.status ?? 200, { "content-type": next.type ?? "text/event-stream" });
+      response.writeHead(next.status ?? 200, { "content-type": next.type ?? "text/event-stream", ...next.headers });
       response.end(next.body);
     });
   });
@@ -76,6 +76,79 @@ test("chat completions: streams text, assembles tool calls and reports usage", a
   assert.equal(body.stream_options.include_usage, true);
   assert.equal(body.temperature, undefined, "no temperature unless configured");
   assert.equal(requests[0].headers.authorization, "Bearer test-key");
+});
+
+// ---- progress: what the provider sends that becomes no other event --------------------
+
+const kinds = (events: StreamEvent[]) => events.map((event) => event.type);
+
+test("chat completions: tool-call fragments, empty deltas and keep-alives are progress", async () => {
+  const { baseUrl } = await fakeServer([
+    () => ({
+      body:
+        ": keep-alive\n\n" +
+        sse([
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "read_file", arguments: '{"pa' } }] } }] },
+          { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"a.txt"}' } }] } }] },
+          { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+          "[DONE]",
+        ]),
+    }),
+  ]);
+  const model: ResolvedModel = { kind: "chat-completions", ref: { provider: "custom", model: "m" }, baseUrl, apiKey: "", temperature: null };
+  assert.deepEqual(kinds(await collect(streamChatCompletions(model, request(hello)))), ["progress", "progress", "progress", "progress", "tool-call", "done"]);
+});
+
+test("responses: argument deltas, reasoning without a summary and response.created are progress", async () => {
+  const call = { id: "fc_1", type: "function_call", call_id: "call_9", name: "read_file", arguments: '{"path":"a.txt"}', status: "completed" };
+  const { baseUrl } = await fakeServer([
+    () => ({
+      body: sse([
+        { type: "response.created", response: {} },
+        { type: "response.in_progress", response: {} },
+        { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [] } },
+        { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "ENC" } },
+        { type: "response.output_item.added", output_index: 1, item: { ...call, arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index: 1, delta: '{"path":' },
+        { type: "response.function_call_arguments.delta", output_index: 1, delta: '"a.txt"}' },
+        { type: "response.output_text.delta", delta: "Reading." },
+        { type: "response.output_item.done", output_index: 1, item: call },
+        { type: "response.completed", response: { usage: { input_tokens: 3, output_tokens: 2 } } },
+      ]),
+    }),
+  ]);
+  const model: ResolvedModel = { kind: "responses", ref: { provider: "xai", model: "grok-5" }, baseUrl, effort: "default", auth: { type: "api-key", apiKey: "k" } };
+  assert.deepEqual(kinds(await collect(streamResponses(model, request(hello)))), [
+    ...Array(7).fill("progress"),
+    "text",
+    "progress",
+    "usage",
+    "replay",
+    "tool-call",
+    "done",
+  ]);
+});
+
+test("anthropic: message_start, a tool call's streamed input and signatures are progress", async () => {
+  const message = { id: "msg_p", type: "message", role: "assistant", content: [], model: "claude-opus-5-5", stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } };
+  const { baseUrl } = await fakeServer([
+    () => ({
+      body: sse(
+        [
+          { type: "message_start", message },
+          { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "read_file", input: {} } },
+          { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":' } },
+          { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '"a.txt"}' } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 9 } },
+          { type: "message_stop" },
+        ],
+        true,
+      ),
+    }),
+  ]);
+  const model: ResolvedModel = { kind: "anthropic", ref: { provider: "anthropic", model: "claude-opus-5-5" }, apiKey: "k", effort: "default", baseUrl };
+  assert.deepEqual(kinds(await collect(streamAnthropic(model, request(hello)))), [...Array(7).fill("progress"), "usage", "replay", "tool-call", "done"]);
 });
 
 test("responses (API key): request shape, reasoning summary, replay items and tool calls", async () => {
@@ -177,6 +250,19 @@ test("responses (ChatGPT plan): namespaced tools, token refresh on 401, plan err
   await assert.rejects(collect(streamResponses(model, request(hello))), (error) => error instanceof ModelError && error.status === 429 && error.code === "subscription_sharing_usage_limit_exceeded");
 });
 
+test("chat completions and responses: a refused request carries the provider's retry-after", async () => {
+  const limited = () => ({ status: 429, type: "application/json", headers: { "retry-after": "7" }, body: JSON.stringify({ error: { message: "slow down", code: "rate_limit_exceeded" } }) });
+  const chat = await fakeServer([limited]);
+  const chatModel: ResolvedModel = { kind: "chat-completions", ref: { provider: "xai", model: "grok-4.7" }, baseUrl: chat.baseUrl, apiKey: "k", temperature: null };
+  await assert.rejects(collect(streamChatCompletions(chatModel, request(hello))), (error) => error instanceof ModelError && error.status === 429 && error.retryAfterMs === 7_000);
+  const responses = await fakeServer([limited]);
+  const responsesModel: ResolvedModel = { kind: "responses", ref: { provider: "openai", model: "gpt-6-astra" }, baseUrl: responses.baseUrl, effort: "low", auth: { type: "api-key", apiKey: "sk" } };
+  await assert.rejects(collect(streamResponses(responsesModel, request(hello))), (error) => error instanceof ModelError && error.status === 429 && error.retryAfterMs === 7_000);
+  const plain = await fakeServer([() => ({ status: 503, type: "application/json", body: JSON.stringify({ error: { message: "busy" } }) })]);
+  const plainModel: ResolvedModel = { ...chatModel, baseUrl: plain.baseUrl };
+  await assert.rejects(collect(streamChatCompletions(plainModel, request(hello))), (error) => error instanceof ModelError && error.status === 503 && error.retryAfterMs === null);
+});
+
 test("responses: drops an optional field the API rejects and retries", async () => {
   const { baseUrl, requests } = await fakeServer([
     () => ({ status: 400, type: "application/json", body: JSON.stringify({ error: { message: "Organization must be verified to generate reasoning summaries.", param: "reasoning.summary", code: "unsupported_value" } }) }),
@@ -224,6 +310,22 @@ test("anthropic: conversation conversion replays blocks and puts images in tool 
   assert.equal(result.tool_use_id, "toolu_1");
   assert.equal(result.content[1].type, "image");
   assert.equal(result.content[1].source.data, "AAAA");
+});
+
+// A turn that fell back to another provider's model: neither adapter sends the other's replay items.
+const readCall = { id: "call_1", type: "function" as const, function: { name: "read_file", arguments: '{"path":"a.txt"}' } };
+
+test("anthropic: an OpenAI step's replay is sent as its text and tool calls", () => {
+  const replay: ReplayState = { provider: "openai", model: "gpt-6.1-sol", items: [{ type: "reasoning", summary: [], encrypted_content: "ENC" }, { type: "message", role: "assistant", content: [{ type: "output_text", text: "Let me read it." }] }] };
+  const messages = toAnthropicMessages([...hello, { kind: "assistant", text: "Let me read it.", toolCalls: [readCall], replay }], { webSearch: true });
+  assert.deepEqual(messages[1], { role: "assistant", content: [{ type: "text", text: "Let me read it." }, { type: "tool_use", id: "call_1", name: "read_file", input: { path: "a.txt" } }] });
+});
+
+test("responses: an Anthropic step's replay is sent as its text and tool calls", () => {
+  // The same model name, so only the provider tells them apart.
+  const replay: ReplayState = { provider: "anthropic", model: "gpt-6.1-sol", items: [{ type: "thinking", thinking: "plan", signature: "SIG" }, { type: "text", text: "Let me read it." }, { type: "tool_use", id: "call_1", name: "read_file", input: { path: "a.txt" } }] };
+  const input = toResponsesInput([...hello, { kind: "assistant", text: "Let me read it.", toolCalls: [readCall], replay }], "gpt-6.1-sol", false, { provider: "openai", search: true });
+  assert.deepEqual(input.slice(1), [{ role: "assistant", content: "Let me read it." }, { type: "function_call", call_id: "call_1", name: "read_file", arguments: '{"path":"a.txt"}' }]);
 });
 
 test("anthropic: streams thinking and text, replays the final content, maps tool use", async () => {
@@ -296,6 +398,40 @@ test("anthropic: a refusal ends the step without running tools", async () => {
   assert.equal(events.some((e) => e.type === "tool-call"), false);
   const done = events[events.length - 1];
   assert.equal(done.type === "done" ? done.finishReason : "", "refusal");
+});
+
+test("maxOutputTokens is sent only when the request sets it, and not on the ChatGPT plan route", async () => {
+  const capped = (n: number): ModelRequest => ({ ...request(hello), maxOutputTokens: n });
+
+  const chat = await fakeServer([() => ({ body: sse([{ choices: [{ delta: { content: "hi" }, finish_reason: "stop" }] }, "[DONE]"]) })]);
+  const chatModel: ResolvedModel = { kind: "chat-completions", ref: { provider: "custom", model: "m" }, baseUrl: chat.baseUrl, apiKey: "", temperature: null };
+  await collect(streamChatCompletions(chatModel, request(hello)));
+  await collect(streamChatCompletions(chatModel, capped(500)));
+  assert.equal("max_tokens" in chat.requests[0].body, false);
+  assert.equal(chat.requests[1].body.max_tokens, 500);
+
+  const completed = () => ({ body: sse([{ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } }]) });
+  const keyed = await fakeServer([completed]);
+  const keyedModel: Extract<ResolvedModel, { kind: "responses" }> = { kind: "responses", ref: { provider: "openai", model: "gpt-6.1-sol" }, baseUrl: keyed.baseUrl, effort: "default", auth: { type: "api-key", apiKey: "sk" } };
+  await collect(streamResponses(keyedModel, request(hello)));
+  await collect(streamResponses(keyedModel, capped(500)));
+  assert.equal("max_output_tokens" in keyed.requests[0].body, false);
+  assert.equal(keyed.requests[1].body.max_output_tokens, 500);
+
+  const plan = await fakeServer([completed]);
+  const planModel: ResolvedModel = { ...keyedModel, baseUrl: plan.baseUrl, auth: { type: "chatgpt", accessToken: async () => "t" } };
+  await collect(streamResponses(planModel, capped(500)));
+  assert.equal("max_output_tokens" in plan.requests[0].body, false, "the plan route forbids it");
+
+  const message = { id: "msg_3", type: "message", role: "assistant", content: [], model: "claude-opus-5-5", stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } };
+  const anthropic = await fakeServer([
+    () => ({ body: sse([{ type: "message_start", message }, { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } }, { type: "message_stop" }], true) }),
+  ]);
+  const anthropicModel: ResolvedModel = { kind: "anthropic", ref: { provider: "anthropic", model: "claude-opus-5-5" }, apiKey: "k", effort: "default", baseUrl: anthropic.baseUrl };
+  await collect(streamAnthropic(anthropicModel, request(hello)));
+  await collect(streamAnthropic(anthropicModel, capped(500)));
+  await collect(streamAnthropic(anthropicModel, capped(1_000_000)));
+  assert.deepEqual(anthropic.requests.map((r) => r.body.max_tokens), [64_000, 500, 64_000]);
 });
 
 // ---- web search ------------------------------------------------------------------

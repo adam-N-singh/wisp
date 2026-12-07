@@ -427,7 +427,7 @@ export const BOX_TOOLS: Record<string, BoxTool> = {
     },
   },
 
-  // Offered only while the agent has skills it may load (see Harness.toolSpecs).
+  // The harness always offers it (Harness.toolSpecs); Claude Code's bridge only while the agent has skills it may load.
   load_skill: {
     spec: tool(
       "load_skill",

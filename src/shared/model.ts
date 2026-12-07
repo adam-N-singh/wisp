@@ -2,6 +2,7 @@
 // background tasks, automations, skills, memory, MCP servers, model providers and voice.
 import type { PageAuthor, PageEditNote, PageRef } from "./pages";
 import type { CatalogPlugin, PluginSkillDescriptor } from "./marketplace";
+import type { ChannelId } from "./channels";
 
 /** Avatar silhouettes. */
 export const AVATAR_SHAPES = [
@@ -144,6 +145,8 @@ export interface AgentSummary {
   instructions: string;
   /** Per-agent model override as "provider:model" (null = app default). */
   model: string | null;
+  /** The model that answers for the rest of a turn when this agent's own can't, as "provider:model" (null or absent = app default). */
+  fallbackModel?: string | null;
   /** The Claude Code session this agent continues, and the last user message it has seen. */
   claudeCodeSession?: { id: string; lastUserSeq: number } | null;
   /** Where the agent's tools run: this PC (default) or the cloud computer. */
@@ -166,6 +169,8 @@ export interface AgentSummary {
   asyncSubagentCount?: number;
   /** Its background subagents may ask for approval in the chat; without it, what needs approval fails in them. */
   backgroundSubagentApprovals?: boolean;
+  /** How much of its model's context window the chat's last request took, in tokens as the provider counted them (the composer's meter). */
+  contextUse?: { tokens: number; window: number };
 }
 
 /** Running a turn, or with background work still running: what the app shows as working. */
@@ -303,7 +308,9 @@ export interface MessageEntry extends EntryBase {
   reasoning?: string;
   reasoningMs?: number;
   /** Where a user message came from. */
-  source?: "user" | "automation" | "desktop-mount";
+  source?: "user" | "automation" | "desktop-mount" | "channel";
+  /** The messaging channel a user message was sent from (its `source` is "channel"). */
+  via?: ChannelId;
   /** Which model wrote an assistant reply, e.g. "anthropic:claude-opus-5-5". */
   modelRef?: string;
   /** See ReplayState. */
@@ -323,6 +330,12 @@ export interface MessageEntry extends EntryBase {
   feedback?: MessageFeedback;
   /** Pages the user changed since their previous message, which this one tells the agent about. */
   pageEdits?: PageEditNote[];
+  /**
+   * What the agent learned outside the conversation (memories and skills added, changed or removed)
+   * since its frozen system prompt's model was last told, which this user message tells it: one
+   * note per change (learnedNotes).
+   */
+  contextNotes?: string[];
   /**
    * A message the box wrote to the agent, which the chat doesn't show: how a background
    * task ended. The outline lists it as a `hidden` user item.
@@ -483,7 +496,26 @@ export interface SendMessageEntry extends EntryBase {
   forwarded?: { agentId: AgentId; sessionId: string; entryId: string };
 }
 
-export type TranscriptEntry = MessageEntry | ToolCallEntry | UserAttachmentEntry | NoticeEntry | EventEntry | SendMessageEntry;
+/**
+ * The older part of the conversation was compacted for the model (src/box/compaction.ts).
+ * The entries it covers stay in the transcript as they were. Each entry is self-contained: a
+ * stub-only compaction that follows an earlier summary carries that summary, its `model` and its
+ * `keptFromSeq` forward.
+ */
+export interface CompactionEntry extends EntryBase {
+  kind: "compaction";
+  /** Tool results of calls before this seq are sent as stubs. */
+  stubBeforeSeq: number;
+  /** The first item the model reads; null until a summary has been written in this conversation. */
+  keptFromSeq: number | null;
+  summary: string | null;
+  /** formatModelRef of the model that wrote the summary; null for the deterministic fallback or when there is none. */
+  model: string | null;
+  tokensBefore: number;
+  tokensAfter: number;
+}
+
+export type TranscriptEntry = MessageEntry | ToolCallEntry | UserAttachmentEntry | NoticeEntry | EventEntry | SendMessageEntry | CompactionEntry;
 
 export type TranscriptEvent =
   | { type: "snapshot"; activeAgentId: AgentId; entries: TranscriptEntry[]; ordered: OrderedStamp }
@@ -689,7 +721,8 @@ export interface AutomationRun {
   id: string;
   startedAt: number;
   finishedAt: number | null;
-  status: "ok" | "error" | "running";
+  /** "missed": its time passed long before the box could fire it (the PC asleep or the app closed), so it was skipped. */
+  status: "ok" | "error" | "running" | "missed";
   trigger: "schedule" | "manual";
   detail?: string;
 }
@@ -699,7 +732,14 @@ export interface AutomationSpec {
   prompt: string;
   trigger: CronTrigger;
   isEnabled?: boolean | null;
+  /** Fire a run however late it is, instead of recording it as missed. */
+  catchUp?: boolean;
+  /** Where a run's result is sent: the app (as without), the paired phone, or both. */
+  deliver?: ResultDelivery;
 }
+
+/** Where an automation's or a scheduled skill's result is sent. */
+export type ResultDelivery = "app" | "phone" | "both";
 
 /** A prompt an agent runs on a schedule, and its runs. */
 export interface Automation {
@@ -715,6 +755,10 @@ export interface Automation {
   trigger: CronTrigger;
   triggerDescription: string;
   runs: AutomationRun[];
+  /** Fire a run however late it is, instead of recording it as missed. */
+  catchUp?: boolean;
+  /** Where a run's result is sent: the app (as without), the paired phone, or both. */
+  deliver?: ResultDelivery;
   filePath: string;
   /** Where it came from: "from_template" for a routine a bot template brought, added switched off. */
   provenance?: "from_template" | "untrusted" | "user" | null;
@@ -725,6 +769,10 @@ export interface Automation {
 export interface SkillTrigger {
   isEnabled: boolean;
   schedule: string;
+  /** Fire a run however late it is, instead of recording it as missed. */
+  catchUp?: boolean;
+  /** Where a run's result is sent: the app (as without), the paired phone, or both. */
+  deliver?: ResultDelivery;
 }
 
 export interface SkillSpec {
@@ -1081,8 +1129,20 @@ export interface ClaudeCodeStatus {
   checkedAt: number;
 }
 
+/**
+ * The custom endpoint's context window, in tokens. Below 16,000 the system prompt, tools, a kept
+ * tail and a summary leave no room to work in, so a smaller value is refused, and one stored before
+ * this floor is treated as not set.
+ */
+export const CUSTOM_CONTEXT_WINDOW_MIN = 16_000;
+export const CUSTOM_CONTEXT_WINDOW_MAX = 10_000_000;
+
 export interface ModelSettings {
   defaultModel: ModelRef;
+  /** The model for summaries and other background work; null: each bot's own model. */
+  helperModel: ModelRef | null;
+  /** The model that answers for the rest of a turn when a bot's own model can't; null: none. */
+  fallbackModel: ModelRef | null;
   reasoningEffort: ReasoningEffort;
   /** Sampling temperature; only sent to xAI and custom endpoints. */
   temperature: number | null;
@@ -1094,9 +1154,51 @@ export interface ModelSettings {
   openai: { auth: "api-key" | "chatgpt"; hasApiKey: boolean; chatgpt: ChatGptStatus };
   anthropic: { hasApiKey: boolean };
   custom: { baseUrl: string; hasApiKey: boolean };
+  /** The custom endpoint's context window in tokens; null: unknown (128,000). */
+  customContextWindow: number | null;
   claudeCode: ClaudeCodeStatus;
   /** Where model requests are made from. With a remote box, the ChatGPT and Claude Code status are the box's. */
   boxLocation: "local" | "remote";
+}
+
+// ---- usage ------------------------------------------------------------------------------
+
+/** What a model call was for. */
+export type UsageKind = "chat" | "automation" | "subagent" | "compaction" | "review" | "judge";
+
+/** One model call's tokens (usage.ts): counts, names and times only, never message text. */
+export interface UsageRow {
+  at: number;
+  agentId: string;
+  sessionId: string;
+  kind: UsageKind;
+  provider: string;
+  model: string;
+  input: number;
+  output: number;
+  /** Of `input`, the tokens read from the provider's cache. */
+  cached: number;
+  /** The names of the tool calls it made. */
+  tools: string[];
+}
+
+export interface UsageTotals {
+  steps: number;
+  input: number;
+  output: number;
+  cached: number;
+}
+
+export interface UsageSummary {
+  totals: UsageTotals;
+  byAgent: Array<UsageTotals & { agentId: string }>;
+  /** "2026-12-04", in the box's time zone, oldest first. */
+  byDay: Array<UsageTotals & { day: string }>;
+  byKind: Array<UsageTotals & { kind: UsageKind }>;
+  /** "provider:model". */
+  byModel: Array<UsageTotals & { model: string }>;
+  /** Most used first. */
+  tools: Array<{ name: string; calls: number }>;
 }
 
 // ---- cloud computer -------------------------------------------------------------------

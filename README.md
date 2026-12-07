@@ -110,6 +110,34 @@ speech APIs, with an API key:
   (from a recorder that can't make MP4) goes to OpenAI, because xAI doesn't list WebM. Replies are read aloud by the
   provider of the agent's voice.
 
+**When a model fails** (all providers but Claude Code, which runs its own loop):
+- Retries: a step that fails before it wrote anything (no reply text, reasoning or tool call) is sent again, the same
+  request, after 2, 8 and 30 seconds, or after the provider's `Retry-After` (capped at 2 minutes). Rate limits, a busy
+  provider, timeouts and dropped connections are retried; a refused sign-in, a bad request, a used-up plan or credit
+  balance, or a conversation too long for the model is not. A step that already wrote something is not retried.
+- The watchdog: a stream that sends nothing for 90 seconds before its first event, or goes silent for 120 seconds
+  after it, is ended and counts as a timeout. At high reasoning effort both limits are 300 seconds. Any sign of life
+  from the provider (a tool call's arguments arriving, reasoning without a summary, a keep-alive) counts, not only
+  text.
+- The fallback model: Settings → Models → **Fallback model** (app-wide, none by default) and each agent's own
+  **Fallback model** (its settings; **App default** uses the app's). When a step still fails after its retries and
+  the failure is one another model might not have, the fallback answers that step and the rest of the turn, with
+  retries of its own, and a notice says so. The next turn tries the agent's own model again. Claude Code can't be a
+  fallback, and an agent on Claude Code has none. Inside a group chat's room a member has 180 seconds, so a member
+  whose provider hangs runs out of time before its fallback is reached.
+- The loop guard: when an agent repeats the exact same tool call and it fails with the same error, the result warns
+  it from the 2nd failure; after the 4th, that call is not run again. A turn in which 3 calls were refused is stopped
+  ("Stopped: the agent kept repeating a step that fails."). A successful change (a write, a command) clears the
+  counts; reading, questions to you and todo list updates don't.
+
+**Settings → Usage** shows the tokens the agents' model steps used over the last 7, 30 or 90 days, as each provider
+reported them: totals, the share read from cache, and tables by bot, day, kind (chat, automations, subagents, …) and
+model, with the most used tools. Each attempt is a step: a retried attempt counts as a step of its own, and an attempt
+that failed before the provider reported its tokens isn't counted. Summaries of long conversations count under the
+Compaction kind, as the model that wrote them reported them; the helper model's other background work and Claude Code
+turns aren't counted. The log is one JSON line per step (counts, names and times; never message text or tool
+arguments) under `<dataDir>/usage/`, one file per month. It grows by month and is never pruned.
+
 Subscription plans and the rules that apply:
 - **ChatGPT**: OpenAI documents Sign in with ChatGPT plan usage for open-source and locally hosted apps; the app follows
   its UI rules ("Continue with ChatGPT", a one-time "You're using your ChatGPT plan" notice, "Using ChatGPT plan ·
@@ -190,7 +218,7 @@ Other scripts:
 | `npm test` | Unit tests: RPC framework, box store and harness, skills (SKILL.md parsing and imports, the store, the harness and Claude Code engine using them, scheduled runs, a gateway round-trip with the mock model), memory (the store, the rules and budget, the prompt, the tools and review, a scripted model, Claude Code's bridge, a gateway round-trip with the mock model through Start fresh conversation), message search (across agents and in one conversation with paging, hidden agents in the roster, automation edits), voice (who transcribes and speaks, xAI's and OpenAI's speech requests against a fake speech server with word timings, language hints and refusals, replies as speakable text in parts, voice memos in the harness and through the gateway with the mock model, a recording uploaded once to a remote box, the web-permission rules), message actions (reactions and Good / Bad votes stored on the entry, sent as ordered `updated` events and kept across a restart, out of the model's conversation; reply quotes in the model's prompt), visualizations (the box tool, its store and `/media`, the frame's document), documents (titles from the first heading, card excerpts, both read in one pass over 256 KB lines built to backtrack, edits that must match once, the note on the user's next message; the page store with each revision's Markdown by hash, a restart, the oldest revisions dropped and Markdown no page names deleted, also with the agent; stale revisions refused, a whole new text refused without its base revision, restore; the tools posting a card and updating it in place, also after Start fresh conversation, and an `editable` event when the run that wrote a page ends; Claude Code's bridge; through the gateway with a scripted model: read-only while the agent writes, the 409s, the Library, revisions, restore, delete and `page-changed` events), canvases (frame addresses with the theme first, the shell with its link guard; the link gate: only http, https, mailto and tel, only within a second of a click or key, one link per click; WebRTC taken out of a frame by a copy of the preload's function, and both shells' Trusted Types policy and default policy; a write refused over a revision the user restored unless it names it; title and card text read in one pass (256 KB of openers that never close in milliseconds) and the same as before, an oversized write's activity line not read for a title; link requests heard twice a second and refusals logged once a minute; pointer lock for a canvas's own frame only; the stage store never going back to an older revision when an event overtakes a read or a restore, against a fake gateway; HTML kept by hash as `.html`, revisions, restore as the user's, renames without a revision, a restart; `write_canvas` and `read_canvas` with their results, the 256 KB cap and refusals; Claude Code's bridge; against a box server: the token on `GET /pages`, main's frames with their headers read from it, a second write as revision 2, rename, the Library, restore and delete; 499 and 422), the full conversation outline (what each kind of entry shows, without tool arguments, output or replay state; an event only when an item is new or changed; new items put in their place; a gateway round-trip with the mock model: thinking, replies and tool calls done and failed, kept live by events, each call's detail on request, `/echo`, Start fresh conversation), model adapters (Chat Completions, Responses incl. the ChatGPT plan route and xAI, Anthropic; each provider's web search: request shapes, search activity, citations, replay, `pause_turn`, refused tools) against local fake servers, Sign in with ChatGPT against a fake auth server, remote MCP servers (Streamable HTTP, OAuth discovery, registration, PKCE, refresh, a tool call through the approval card, the hand-off to a remote box) against a fake MCP server and a fake authorization server, Connect Apps (every catalog entry checked, fields filled into addresses and headers, apps and more accounts added through the gateway against fake MCP servers, renames, a new token, removal, replies and events in order, switched-off tools kept from the model and from Claude Code, app instructions in the prompt only while the app's tools are on), bot templates (the format and its checks, hidden characters taken out, an agent made into versions and a new agent made from one through the gateway with the same skills, routines and memories, publishing and the tokenless `/t/` link, imports that report what they skip, routines that don't run until switched on, main's fetcher, every starter in the gallery and its listing), background commands (real processes started into their log, awaited for a line of output and to their end, stopped with every process they started, a command past its timeout kept running; a restarted daemon marking what it can't see as lost; the box's registry, the hidden message and wake when one ends unseen, none after a stop or an await, lost tasks after a restart of the box or the PC, the cloud computer's against a fake sandbox, the Ended list and Stop all, and a remote box whose PC drops and reconnects), subagents (a child's own session, prompt-only conversation, fewer tools and an explore child's read-only ones, refusals with why; a foreground reply cut to about 8k characters as the call's result; a background one as an Async task with its progress, its end waking the parent and Stop telling it without; 3 per agent and 6 in the box, 25 steps, a token budget from usage events; approval cards copied into the parent's chat and answered on the child's entry, through a group chat's room too, a background one failing them unless the agent lets it ask; deleting a thread, a group chat or the agent deletes its children and drops their notes, as Start fresh does; the parent's interrupt stopping a foreground child only; aborted after a restart, a background one's parent told; Claude Code's own subagents routed into a conversation of their own with their approvals still settling; the gateway's `readSubagents` and a subagent's outline), task threads (the fork's hidden copy of the chat, capped at what the model reads, and the prompt cache; the thread's own run, approvals, questions and todos; the card following rename, pin, unread replies and Mark as finished, and what the chat is told; a thread's background commands, also after it is deleted; deleting a thread or its agent, and Start fresh; the gateway's thread methods and their refusals; Read aloud in a thread), plugin marketplaces (sources however they're written, the marketplace and plugin formats with what isn't supported, GitHub archives read entry by entry with links, escapes and long names; through the gateway against a fake GitHub: a marketplace indexed and pinned, plugins reviewed, refused without the review or with a stale one, installed with their values and a server that runs only once confirmed, without the box's keys in its environment, read-only plugin skills without their hidden characters, run and copied, a second plugin with an installed one's name refused, a plugin in its own repository read on demand, a restart, an update's review (the version, a skill changed with a hidden message cleaned out, one added and one removed, with their texts, and its other files), a refresh that never moves an installed plugin, an update that asks again when its command changes, uninstall, a marketplace added by its link, removal; `renames` chains followed to a listed plugin or null, loops and dead ends skipped; a plugin turned off with its server stopped, its skills gone and its values and server settings kept, also across a restart, and back on, its server shown off (`pluginOff`) with its own switch refused meanwhile; a renamed plugin moved with its server id, settings, data and skills, a removed one kept until the user confirms only it; the daily check on a moved clock: not before a day, only head commits when nothing moved, a marketplace with nothing installed left alone, newer files marked for a plugin in the repository and one in its own without installing or re-indexing, its scratch folder gone, then Refresh and the update as before; a change to a plugin's servers alone, at the same commit, marked and then read as an update that asks again), the composer's `/` menu (a plugin's skill as `/<plugin>:<skill>`, matched and run with the colon or a dash; with the colon only the plugin's skill, never an own skill that folds to it, also through `load_skill`; a new or renamed own skill refused a plugin's command, also while the plugin is turned off, and one that had it first kept while edited), plugin files at startup (nothing deleted when `plugins.json` is unreadable, missing or has an entry that fails its checks; an old commit folder deleted only when no MCP server runs from it; `plugin-data/` never), line diffs (the changed middle of a long text, unchanged runs folded, too-long changes refused), updates (a check, the download and its progress, ready and announced once, kept ready through later checks and failures unless a newer version turns up, one check at a time, the automatic schedule switched off and on, short error lines, nothing in a development build), the agent browser (snapshots of an accessibility tree with refs, secret fields left out, refs kept until the page navigates, same-origin frames read in their place with refs that name their frame and other frames named but unread, fields holding a value described first wherever they are and one left undescribed showing no value, window places kept per agent and dropped when no screen shows them, the untrusted-content wrapper, which addresses open, keys, secret fields, how the policy rates clicks, typing and keys, site grants and denials, what an approval card shows, an approval not carrying over to a changed page and carrying over once to a call resent with the user's answer; in the harness, a question card for a tool that asks the user, one approval across a hand-over, and a call while the PC is offline), the vault (values sealed, an unreadable vault.json never written over, password exports, site matching, `vault_list` value-free, fills refused on the wrong origin or into a frame, the card always asking, approvals spent once and bound to the tab, document and fields shown, what a fill reports and logs (skipped dropdowns, interruptions, maybe-filled fields), list boxes and role overrides masked, over-long import rows reported, masking in snapshots, values blanked as forms and scripts encode them and on the clipboard, clipboard chords, screenshot regions found by value, frame worlds dropped on navigation, the audit chain and its sealed head, a torn last line recovered), the Claude Code engine against a fake CLI, the MCP bridge, cloud tools, cron, command classifiers, permission policy, the standalone box server (settings, TLS, tokens, admin, gateway round-trip, uploads, ChatGPT refresh, time zones) |
 | `npm run test:e2e` | Build, then drive the real app with Playwright, the mock model and a local fake OpenAI-compatible endpoint. Screenshots go to `test/e2e/screenshots/`; one of them captures your actual screen |
 | `npm run test:e2e:remote` | Build, start the standalone box server on loopback, and switch the real app to it (prompt, a PC tool call, an image upload, a background command on the PC stopped from Async tasks, the agent browser on a local test page, a vault fill on this PC with no value on the server, a canvas kept on the server and run on this PC's stage, switching back) |
-| `npm run build:box-server` / `npm run box-server` | Build only the standalone box server and the Claude Code bridge; run it (`--help` lists its settings) |
+| `npm run build:box-server` / `npm run box-server` | Build only the standalone box server, the Claude Code bridge and the WhatsApp worker; run it (`--help` lists its settings) |
 | `npm run package` | Production build (minified, `NODE_ENV=production`), then a Windows NSIS installer via electron-builder in `release/`, with the `latest.yml` and blockmap updates use; nothing is uploaded. It isn't code-signed, so Windows SmartScreen asks once: **More info → Run anyway** |
 | `npm run release` | The same, then uploads the installer, blockmap and `latest.yml` to a draft GitHub release (needs `GH_TOKEN`; see [Installer and updates](#installer-and-updates)) |
 
@@ -220,6 +248,74 @@ To publish a release:
 4. Publish the draft on GitHub. Installed copies pick it up on their next check; drafts and pre-releases are skipped.
 
 The repository and its releases must be public, as installed copies read them without a token.
+
+## WhatsApp
+
+You can reach your bots from your phone over WhatsApp: the box links a WhatsApp account as a linked device, as
+WhatsApp Web does, and a message from a phone you paired goes to a bot as if typed in the app. The bot's reply comes
+back in the same chat.
+
+This uses WhatsApp's linked-devices feature through an unofficial library ([Baileys](https://github.com/WhiskeySockets/Baileys)).
+WhatsApp can restrict accounts that use unofficial clients, and an update on their side can break it. A separate
+number for your bots limits the risk.
+
+**Link and pair** in Settings → Reach:
+- Pick the number your bots use: **A separate number for my bots** (recommended; you message it from your own phone)
+  or **My own number** (you message yourself). Then **Link WhatsApp** and scan the code with WhatsApp on the phone
+  that has that number: Settings → Linked devices → Link a device.
+- **Add my phone** shows a six-digit code that works for 10 minutes. Send it from your phone to the bot's number, or
+  with your own number in your chat with yourself. Five wrong codes cancel it. Paired phones are listed with
+  **Remove**.
+- With a [remote box](#remote-box), all of this runs on the server: the code to scan is made there and shown in the
+  app, and the bots answer while this PC is off.
+- Don't link the same WhatsApp account on this PC and on a box server at once: both would answer.
+- **Reset…** (shown when the channel is in an error, such as saved files this PC can't open) starts over: it forgets
+  the linked account and every paired phone. A reset, or an unlink while WhatsApp isn't connected, doesn't remove the
+  device from WhatsApp's own Linked devices list, so remove it there.
+
+**From the phone**: `/bots` lists your bots, `/bot <name>` switches bot, `/status` says what the current bot is doing,
+`/stop` stops it, `/new` starts a fresh conversation, `/compact` summarises earlier messages, `/quiet 2h` sends no
+unasked messages for a while (`/quiet off` ends it) and `/help` lists these. A bot's own skill runs as `/<skill>`, as
+in the app. Anything else is a message to the current bot.
+
+**What the phone is told**: the bot's reply, a line when it couldn't finish, its questions (with numbered options;
+reply with a number or your own words) and its approval notices. Retries, the switch to a fallback model and
+summarising are shown only in the app. An automation's or scheduled skill's result goes to the phone when its
+editor's **Send the result to** says This app and my phone (it always goes to the app); that choice shows when a phone
+is paired, or when the result is already set to go to one.
+
+**Approvals** for actions on your PC can't be given from the phone: the notice says what the bot wants to run and
+where, and you approve it at the PC (or send `/stop`). A box that could approve would let a compromised server run
+commands on your PC.
+
+**What is read and kept**:
+- Like WhatsApp Web, the linked device receives every message to the linked account, groups included. Only messages
+  from a paired phone are passed to your bots; with your own number, only your chat with yourself is. Everything
+  else is dropped without being stored or logged, and gets no reply. With a separate number, a one-to-one message
+  that is not from a paired phone is counted ("Messages ignored"); with your own number, a message in your chat with
+  yourself before a phone is paired is. Messages older than ten minutes, reactions, edits and everything else dropped
+  are not counted.
+- Because the device receives all of it, the saved session also holds WhatsApp's protocol keys and identifiers for
+  the account's contacts and groups (no message content).
+- From a paired phone: text, photos and documents up to 20 MB, and voice notes, which are transcribed (by a connected
+  provider that can) and given to the bot as a voice memo. The files are saved, not encrypted, in the box's
+  `attachments/` folder, with the files you attach in the app.
+- Messages sent more than 10 minutes before WhatsApp reconnected are not acted on; the phone is told how many.
+
+**Where the session is kept**: the box keeps the linked session and the paired phones in `channels/` in its data
+folder. The saved session is a working login for the linked device: anyone who gets these files can use WhatsApp as
+that device, reading new messages to the account and sending as it, until the device is removed under Linked devices
+in WhatsApp. Only the box on this PC encrypts them at rest, with a key kept in the app's secret store. On a box
+server they are owner-only files (mode 600) in the data volume, not encrypted. When no keyring (GNOME Keyring or
+KWallet) is available at launch on Linux, Electron's `safeStorage` reports encryption as unavailable, so no key is
+made and the files are saved unencrypted, as on a box server. Either way, keep the data folder or volume private, and
+back it up as you do the rest. If a saved key can no longer be read later (a locked or missing keyring, or the data
+folder moved to another user or PC), Reach shows that the saved files can't be opened on this PC, and **Reset…**
+starts over.
+
+**Unlink** in Settings → Reach logs the device out, so WhatsApp removes it from Linked devices, and deletes the
+session. Paired phones are kept for the next link. Removing the device from the phone's Linked devices list works
+too: the box deletes the session and Reach shows WhatsApp as not linked.
 
 ## What you can do
 
@@ -276,7 +372,7 @@ The repository and its releases must be public, as installed copies read them wi
     answers. A document or canvas card in the thread opens the page beside the thread, whose message box writes to the
     thread.
   - The thread is named after the message's first line. Only a message in the chat starts one, and not one whose turn
-    is more than the model reads at once (a 400k-character budget), which would leave the thread with nothing. The
+    is more than the model reads at once (about 90% of its context window), which would leave the thread with nothing. The
     chat gets the thread's card, which opens it and says how it is: working, **Needs attention** (an approval or a
     question waits there), the new reply you haven't seen, or **Done**. Each open (or pinned) thread is a row of its own
     under its bot in the sidebar ("Open task {name}", with ", new reply" or ", needs attention"), and the details
@@ -297,6 +393,28 @@ The repository and its releases must be public, as installed copies read them wi
     (the bot's threads) and the chat's `task-changed` entries; the box's side is `src/box/threads.ts`. Threads open
     in the chat's place only: there's no side-by-side layout, nor threads in group chats, a thread of a thread, or a
     thread's tab in the full conversation. Find in chat and Show full conversation are the chat's.
+- **Long conversations**: When a conversation nears its model's limit, old tool output is trimmed first: a long
+  result (or one with an image) from earlier in the conversation is sent as a short stub. When that isn't enough,
+  earlier messages are summarised, and the model reads the summary and the newest messages in their place. The chat
+  still shows every message.
+  - The summary is the helper model's (Settings → Models). It reads at most 60% of its own context window, so a
+    helper with a smaller window than the bot's summarises from less: it reads the newest of the earlier messages,
+    and is still given the first line of every earlier request it can't read. When the helper can't be reached,
+    those first lines are the summary until it can.
+  - On a turn that ran on the fallback model, the conversation is cut to fit the fallback's window.
+  - The chat shows **Older tool output trimmed** where the stubs start, and **Earlier messages summarised** above
+    the first message the model still reads in full, which opens to the summary.
+  - `/compact` summarises on request. It says **Nothing to compact yet.** when the conversation is too short,
+    **Nothing new to compact.** when nothing was said since the last summary, and **Wait until the agent has
+    finished.** during a turn. A bot on Claude Code keeps its own context, so `/compact` says there's nothing to
+    compact.
+  - From 40% use, a thin bar under the message box, labelled **Context 62%** (say), shows how full the model's
+    context was at the last request; its tooltip gives the window. It changes after each compaction, and when the
+    bot's model or a model's window changes. A bot on Claude Code has none.
+  - A model the app doesn't know is taken to have 128,000 tokens; the custom endpoint's card in Settings → Models
+    has a **Context window (tokens)** field for its real size, from 16,000 to 10,000,000. Below 16,000 the system
+    prompt, the tools, the newest messages and a summary leave no room to work in, so a smaller size saved earlier
+    is treated as not set. The gateway method is `compactConversation`.
 - **Full conversation**: **Show full conversation**, in an agent's actions menu, behind the outline button in the
   conversation's header, or in the palette, opens an outline of the whole conversation in order: your
   messages, the model's thinking, the replies, the cards the agent posted (questions, approvals, visualizations) and
@@ -559,6 +677,11 @@ The repository and its releases must be public, as installed copies read them wi
 - **Agent tools in the box**: todo list, questions back to you (answered inline), web fetch, scheduling its own automations, documents, canvases.
 - **Approvals**: risky actions show a card with **Allow once / Always allow … / Deny / Never** (a vault fill's has **Allow once / Deny** only). Remembered decisions are listed in Settings → Permissions.
 - **Automations**: cron schedules per agent (presets or raw cron), run now, edit, enable/disable.
+  An automation whose time passed while the app was closed is skipped and shown as missed, unless it is more recent
+  than half its interval (2 minutes to 2 hours) or has **Catch up missed runs** on. With **Catch up missed runs** on
+  (an automation's or a scheduled skill's own switch, off by default), a run however late fires once when the app is
+  back, instead of being recorded as missed. Nothing runs or is marked missed until the box has its model settings. A
+  run whose turn fails is recorded as an error with what went wrong; a missed run shows the time it was due.
 - **Skills**: named Markdown instructions each agent keeps, in the agent's **Skills** tab
   (**Ctrl+Shift+W**). Create and edit them, import a SKILL.md or any Markdown by pasting it or from a link (GitHub file,
   skill-folder and gist links fetch the raw file), run one now, or run it on a cron schedule.
@@ -577,11 +700,15 @@ The repository and its releases must be public, as installed copies read them wi
   **Open memory** lists the memories to add, edit and delete. **Import memory** sends the agent notes you paste (or
   what another assistant remembers about you, using the prompt shown there to ask it), and the agent saves what's
   worth keeping.
-  - The agent's system prompt lists its memories with their ids and dates, read when a turn starts, plus guidance on
-    what to keep: facts about you and your work, your preferences, and how you like work done, but no secrets. The
-    agent saves, rewrites and forgets memories with `save_memory`, `update_memory` and `forget_memory`. Claude Code
-    agents get the same list and tools through the bridge. With the mock model, the message `/system` shows the
-    prompt.
+  - The agent's system prompt lists its memories with their ids and dates, taken when the conversation starts, plus
+    guidance on what to keep: facts about you and your work, your preferences, and how you like work done, but no
+    secrets. The agent saves, rewrites and forgets memories with `save_memory`, `update_memory` and `forget_memory`.
+    Claude Code agents get the same list and tools through the bridge. With the mock model, the message `/system`
+    shows the prompt.
+  - For a bot on one of the app's own models, a conversation's instructions are fixed when it starts. A memory or skill
+    that changes later reaches the bot as a short note on your next message, and joins the instructions when you start
+    fresh. A memory you delete or edit yourself (or one you reject in review) takes effect on your next message: the bot
+    is no longer sent its old text. A bot on the Claude Code engine sees every change at once.
   - **Review before saving** (per agent) holds what the agent saves, changes or forgets until you **Approve** or
     **Reject** it. A dot on the Overview tab shows that something waits.
   - A memory is one line of up to 500 characters, and an agent keeps up to 100 memories and 8,000 characters in all,
@@ -765,8 +892,9 @@ takes its messages from the group only, never from `deliverMessage`), each task 
 starts with a hidden copy of the chat up to its message (entries marked `inherited`; see Task threads above), and each
 subagent a `task:<subagentId>:<parent>` one (see Subagents).
 - Each session has its own run, pending question or approval, todos, Claude Code session and turn numbers, and its own
-  transcript: `sessions/<agentId>/<session>.jsonl`, with `:` written as `~`, beside `<session>.todos.json` and an
-  `index.json` of what else it keeps. Its events are stamped in a replica of their own,
+  transcript: `sessions/<agentId>/<session>.jsonl`, with `:` written as `~`, beside `<session>.todos.json`, the
+  system prompt and tools its conversation is sent in `<session>.prompt.json` (the main session's is
+  `main.prompt.json`), and an `index.json` of what else it keeps. Its events are stamped in a replica of their own,
   `transcript:<agentId>\0<sessionId>`, so a client tells them apart by the stamp. Memory, skills, apps, the workspace
   and the computer are the agent's.
 - Two sessions of one agent run at the same time. The roster row's live state (what it's doing, whether it waits for

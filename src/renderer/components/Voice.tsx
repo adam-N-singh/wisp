@@ -5,7 +5,7 @@ import { type CSSProperties, type MouseEvent, type ReactNode, useCallback, useEf
 import type { AgentSummary, MessageEntry, TranscriptWord, VoiceMemo } from "../../shared/model";
 import { useStore } from "../store/store";
 import { claimPlayback, MEMO_SPEEDS, memoAudioUrl, memoSpeed, readAloud, readAloudErrors, readAloudKey, readingAloud, releasePlayback, setMemoSpeed, stopReadingAloud, useVoiceCapabilities } from "../store/voice";
-import { Icon } from "./icons";
+import { Icon, SentViaMark } from "./icons";
 
 /** "0:42", "1:05:09". */
 export function formatDuration(ms: number): string {
@@ -182,6 +182,7 @@ export function VoiceMemoMessage({ entry, memo, quote }: { entry: MessageEntry; 
             style={{ "--progress": `${(shownMs / durationMs) * 100}%` } as CSSProperties}
           />
           <span className="voice-memo__time">{state === "idle" && positionMs === 0 ? formatDuration(durationMs) : `${formatDuration(shownMs)} / ${formatDuration(durationMs)}`}</span>
+          {entry.via != null ? <SentViaMark via={entry.via} /> : null}
           <button type="button" className="voice-memo__speed" aria-label={`Playback speed ${speed}×, change it`} title="Playback speed" onClick={() => setMemoSpeed(nextSpeed)}>
             {speed}×
           </button>

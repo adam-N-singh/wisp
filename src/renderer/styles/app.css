@@ -1128,6 +1128,66 @@ textarea {
   background: var(--wisp-bg-accent-secondary-hover);
 }
 
+/* Where the model's copy of the conversation was compacted (Transcript.tsx CompactionView). */
+.compaction-divider {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 4px 0 10px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--font-size-xs);
+  color: var(--wisp-text-tertiary);
+}
+
+.compaction-divider::before,
+.compaction-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--wisp-border-tertiary-translucent);
+}
+
+/* The label stays on one line, cut short with an ellipsis in a narrow window. */
+.compaction-divider > span {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compaction-divider > svg {
+  flex: none;
+}
+
+.compaction-divider--toggle {
+  cursor: pointer;
+}
+
+.compaction-divider--toggle:hover {
+  color: var(--wisp-text-secondary);
+}
+
+.compaction-summary {
+  max-height: 320px;
+  overflow-y: auto;
+  margin: 0 auto 10px;
+  max-width: min(560px, 85%);
+  padding: 8px 12px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--wisp-border-tertiary-translucent);
+  color: var(--wisp-text-secondary);
+}
+
+.compaction-summary .markdown {
+  font-size: var(--font-size-sm);
+  line-height: 18px;
+}
+
 .message {
   position: relative;
   display: flex;
@@ -1467,6 +1527,14 @@ button.reply-quote:hover {
   gap: 4px;
   font-size: var(--font-size-xs);
   color: var(--wisp-text-quaternary);
+}
+
+/* A user message sent from a phone (SentViaMark). */
+.sent-via {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  opacity: 0.8;
 }
 
 .message__bubble {
@@ -2940,6 +3008,11 @@ button.reply-quote:hover {
   color: var(--wisp-text-danger-primary);
 }
 
+/* Information, not a failure: "Nothing to compact yet." and the like. */
+.composer__error--info {
+  color: var(--wisp-text-secondary);
+}
+
 /* The composer's "/" menu of skills. */
 .slash-menu {
   position: absolute;
@@ -3600,6 +3673,18 @@ button.reply-quote:hover {
   gap: 6px;
 }
 
+.automation-form label.automation-form__check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-weight: var(--font-weight-normal);
+}
+
+.automation-form__check input {
+  margin: 0;
+  accent-color: var(--wisp-bg-accent-primary);
+}
+
 .form > .segmented {
   align-self: flex-start;
 }
@@ -3895,6 +3980,47 @@ button.reply-quote:hover {
   flex-shrink: 0;
 }
 
+/* Every usage table has the same columns: a name, then three number columns of fixed width. */
+.usage-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: var(--font-size-sm);
+}
+
+.usage-table col.usage-table__number-col {
+  width: 112px;
+}
+
+.usage-table th,
+.usage-table td {
+  padding: 6px 8px 6px 0;
+  border-bottom: 1px solid var(--wisp-border-quaternary-translucent);
+  text-align: left;
+}
+
+.usage-table th {
+  font-weight: var(--font-weight-medium);
+  color: var(--wisp-text-tertiary);
+}
+
+.usage-table .usage-table__number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-table td:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The totals, in the same font as the tables' numbers. */
+.usage-total {
+  font-size: var(--font-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
 .settings-status {
   margin-top: 8px;
   font-size: var(--font-size-sm);
@@ -4033,6 +4159,121 @@ button.reply-quote:hover {
   padding: 6px 0;
   border-bottom: 1px solid var(--wisp-border-quaternary-translucent);
   font-size: var(--font-size-sm);
+}
+
+/* ---- Settings → Reach (ReachSettings.tsx) ------------------------------------------ */
+
+.reach-modes {
+  border: none;
+  margin: 4px 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.reach-modes__option label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.reach-modes__option input,
+.automation-form__choice input {
+  margin: 0;
+  accent-color: var(--wisp-bg-accent-primary);
+}
+
+.reach-modes__option .form-hint {
+  margin: 2px 0 0 21px;
+}
+
+/*
+ * The code WhatsApp scans: dark on light in a white frame at least four modules wide (16px at this size), so it
+ * scans in either theme; the image keeps square corners. The inner box is its place while it is drawn.
+ */
+.reach-qr-frame {
+  display: inline-block;
+  margin: 4px 0 8px;
+  padding: 16px;
+  border-radius: var(--radius-lg);
+  background: #fff;
+}
+
+.reach-qr {
+  display: block;
+  width: 240px;
+  height: 240px;
+  border-radius: 0;
+  background: #fff;
+}
+
+.reach-code {
+  margin: 8px 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--wisp-border-tertiary-translucent);
+  background: var(--wisp-bg-elevated);
+}
+
+.reach-code__digits {
+  font-family: var(--font-mono);
+  font-size: 32px;
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+}
+
+.reach-code p {
+  margin: 4px 0 0;
+}
+
+.reach-code__countdown {
+  font-size: var(--font-size-sm);
+  color: var(--wisp-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.reach-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.reach-confirm p {
+  margin: 0;
+}
+
+.reach-help {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.reach-help code {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+/* The automation editor's "Send the result to" (InfoPane.tsx). */
+.automation-form__choice {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.automation-form__choice legend {
+  margin-bottom: 4px;
+  padding: 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--wisp-text-secondary);
 }
 
 /* The credential-request card in the chat (CredentialCard.tsx). */
@@ -5466,6 +5707,34 @@ button.reply-quote:hover {
   padding: 4px 4px 0;
   font-size: var(--font-size-xs);
   color: var(--wisp-text-tertiary);
+}
+
+.composer__context-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 4px 0;
+}
+
+.composer__context {
+  flex: 1;
+  height: 3px;
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background: var(--wisp-bg-secondary);
+}
+
+.composer__context-label {
+  flex: none;
+  font-size: var(--font-size-xs);
+  color: var(--wisp-text-tertiary);
+  white-space: nowrap;
+}
+
+.composer__context-fill {
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: var(--wisp-text-tertiary);
 }
 
 .composer__model {

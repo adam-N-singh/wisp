@@ -21,7 +21,7 @@ export function statusLine(agent: AgentSummary): { text: string; tone: "default"
   if (agent.isGroup && agent.isRunning) return { text: groupActivityText(agent) ?? "Replying…", tone: "working" };
   if (isSessionRunning(agent)) {
     const activity = agent.currentActivity;
-    return { text: activity?.kind === "tool" || activity?.kind === "searching" ? activityText(activity) : agent.isComposingMessage ? "Writing…" : "Thinking…", tone: "working" };
+    return { text: activity?.kind === "tool" || activity?.kind === "searching" || activity?.detail != null ? activityText(activity) : agent.isComposingMessage ? "Writing…" : "Thinking…", tone: "working" };
   }
   if (isAgentWorking(agent)) return { text: backgroundText(agent), tone: "working" };
   const preview = agent.lastMessagePreview ?? (agent.lastEntry?.kind === "text" ? agent.lastEntry.text : agent.lastEntry?.kind === "attachment" ? `${agent.lastEntry.count} attachment(s)` : "");

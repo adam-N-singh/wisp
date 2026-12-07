@@ -14,7 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { type BackgroundShellStatus, parseShellStatus } from "../shared/background-shell";
 import { botTemplateFileName, readBotTemplate, SHARE_ID_PATTERN } from "../shared/bot-template";
 import { EdgeCallFailure } from "../shared/rpc/edge";
-import { type BoxConfig, gatewayEdge } from "../shared/edges";
+import { type BoxConfig, type BoxControlConfig, gatewayEdge } from "../shared/edges";
 import { GATEWAY_CAPABILITIES, GATEWAY_PROTOCOL_VERSION, type LocalExecRequest, type LocalMachine, type LocalToolDescriptor, type ToolResult } from "../shared/gateway-protocol";
 import { MAX_ATTACHMENT_BYTES, mimeFor, safeFileName } from "../shared/mime";
 import { locatorPageId, pageKindOf } from "../shared/pages";
@@ -30,6 +30,7 @@ import {
   type ModelChoice,
   parseModelRef,
   parseVoiceId,
+  qualifiedSkillCommand,
   type ProviderId,
   skillCommand,
   type SkillImportEvent,
@@ -54,9 +55,14 @@ import {
   templateView,
 } from "./bot-templates";
 import { AsyncTaskError, AsyncTasks } from "./async-tasks";
+import { scrubSecretEnv } from "../box-server/config";
+import type { RouterDeps } from "./channels/router";
+import { PhoneChannels, phoneTaps } from "./channels/service";
+import type { WorkerHandle } from "./channels/whatsapp-linked/adapter";
+import { spawnWorkerProcess, workerScriptPath } from "./channels/worker-process";
 import { approveClaudeCodeRequest, type BridgeRunState, ClaudeCodeEngine, type EngineHost } from "./claude-code";
 import { CloudComputer } from "./cloud-computer";
-import { Harness, type LocalToolCall, publicEntry, type SessionHooks } from "./harness";
+import { Harness, type LocalToolCall, publicEntry, type SessionHooks, type TurnOutcome } from "./harness";
 import { bearerMatches, CommandError, isInside, openSse, readBody, readJson, sendJson as json } from "./http";
 import { isSecureEndpoint } from "../shared/mcp-oauth";
 import { GITHUB_HOSTS, type MarketplaceHosts } from "./marketplace";
@@ -73,6 +79,7 @@ import { buildAutomation, Scheduler } from "./scheduler";
 import { buildSkill, fetchSkillText, skillFromMarkdown } from "./skills";
 import { BoxStore } from "./store";
 import { ThreadError, Threads } from "./threads";
+import { UsageLog } from "./usage";
 import { greetingText, speakableText, speaker, speechConnections, speechParts, synthesize, transcribe, voiceCapabilities, VoiceError } from "./voice";
 
 export interface BoxHostOptions {
@@ -104,12 +111,22 @@ export interface BoxHostOptions {
   marketplaceClock?: () => number;
   /** Extra routes behind the token (the standalone server's /admin); resolve true when handled. */
   routes?(request: IncomingMessage, response: ServerResponse, url: URL): Promise<boolean>;
+  /**
+   * When the phone channel is built: "configure" (the box on this PC, at its first configure, with the
+   * key main sends there, if any) or "start" (a box server, at once: it seals nothing). "configure" by default.
+   */
+  channels?: "configure" | "start";
+  /** Starts the WhatsApp worker with the environment given; the real child process unless a test gives a fake. */
+  spawnWhatsAppWorker?: (env: NodeJS.ProcessEnv) => WorkerHandle;
+  /** The WhatsApp worker's environment: the box's own, without the model and cloud secrets, unless given. */
+  workerEnv?: () => NodeJS.ProcessEnv;
   log(line: string): void;
 }
 
 export interface BoxHost {
   readonly port: number;
-  configure(next: BoxConfig): void;
+  /** `channelsKey`: the key that seals the phone channel's files (the box on this PC only); kept in memory, never in config(). */
+  configure(next: BoxControlConfig): void;
   config(): BoxConfig | null;
   listModels(provider: ProviderId): Promise<ModelChoice[]>;
   localExecReady(): boolean;
@@ -119,7 +136,8 @@ export interface BoxHost {
   mcpSignInChanged(serverId: string): void;
   /** Runs the daily plugin update check now for the marketplaces it's due (it otherwise looks every hour). */
   checkPluginUpdates(): Promise<void>;
-  close(): void;
+  /** Stops everything; resolves once the phone channel's worker has saved its session and exited (or was killed). */
+  close(): Promise<void>;
 }
 
 interface LocalExecSession {
@@ -284,6 +302,12 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     log,
   });
 
+  // The phone channel (built below, once the harness is): a bot's questions and approvals reach it.
+  let phone: PhoneChannels | null = null;
+  const tellPhone = phoneTaps(() => phone);
+
+  // What each model step used, by month (Settings → Usage).
+  const usage = new UsageLog(join(options.dataDir, "usage"));
   const harness: Harness = new Harness({
     store,
     models: () => config?.models ?? null,
@@ -308,7 +332,12 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       settled: (agentId, sessionId) => sessionHooks(sessionId)?.settled?.(agentId, sessionId),
       subagents: (agentId, sessionId) => sessionHooks(sessionId)?.subagents?.(agentId, sessionId),
     },
-    emit: broadcast,
+    usage,
+    // The main session's activity also goes to the phone channel.
+    emit: (channel, payload) => {
+      broadcast(channel, payload);
+      tellPhone.main(channel, payload);
+    },
     log,
   });
   // Group chats: the rooms' turns, run in their members' `group:<roomId>` sessions.
@@ -324,7 +353,11 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
   const threads = new Threads({
     store,
     harness: () => harness,
-    emit: broadcast,
+    // A thread's question or approval also goes to the phone, as a notice to answer it in the app.
+    emit: (channel, payload) => {
+      broadcast(channel, payload);
+      tellPhone.thread(channel, payload);
+    },
     sessionDeleted: (agentId, sessionId) => asyncTasks.forgetSession(agentId, sessionId),
     subagentIds: (agentId, sessionId) => harness.subagents.idsOf(agentId, sessionId),
   });
@@ -363,15 +396,53 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
   syncMcp();
   plugins.startChecks();
 
+  // The phone channel: WhatsApp as a linked device, its owners and the router between them and the bots.
+  // It holds no harness or store: only the methods the router may call, bound here.
+  const workerEnv = options.workerEnv ?? (() => scrubbedEnv(process.env));
+  const spawnWhatsAppWorker =
+    options.spawnWhatsAppWorker ?? ((env: NodeJS.ProcessEnv) => spawnWorkerProcess({ workerPath: workerScriptPath(__dirname), attachmentsDir: resolve(attachmentsDir), env, log }));
+  phone = new PhoneChannels({
+    dataDir: options.dataDir,
+    attachmentsDir: resolve(attachmentsDir),
+    store: routerStore(store),
+    harness: routerHarness(harness),
+    skillCommands: (agentId) => store.listSkills(agentId).map((skill) => `/${qualifiedSkillCommand(skill.name)}`),
+    summarising: (agentId) => harness.isSummarising(agentId, MAIN_SESSION),
+    spawnWorker: () => spawnWhatsAppWorker(workerEnv()),
+    // As the app's own voice memos are: with the providers connected now, the bot's own first.
+    transcribe: (audio, { agentId, signal }) => transcribe(config?.models ?? null, audio, { prefer: agentProvider(agentId ?? undefined), signal }),
+    changed: (state) => broadcast("channels", state),
+    log,
+  });
+  const channels = phone;
+  // A box server's is built now (it seals nothing); the box on this PC's at its first configure.
+  if (options.channels === "start") channels.start(null);
+
+  /** How a fired run's turn ended, for its record: null unless it failed. */
+  const runFailure = (outcome: TurnOutcome): string | null => (outcome.outcome === "error" ? (outcome.error ?? "The run failed.") : null);
   const scheduler = new Scheduler(
     store,
-    (automation) => {
+    (automation, settled) => {
       if (store.getAgent(automation.agentId) == null) return false;
       harness.recordAutomationEvent(automation, "ran");
-      return harness.submitPrompt(automation.agentId, { prompt: `[Automation “${automation.name}”] ${automation.prompt}`, attachmentPaths: [], attachmentNames: [], clientNonce: null, source: "automation" });
+      return harness.submitPrompt(automation.agentId, { prompt: `[Automation “${automation.name}”] ${automation.prompt}`, attachmentPaths: [], attachmentNames: [], clientNonce: null, source: "automation" }, (outcome) => {
+        settled(runFailure(outcome));
+        // The run's own outcome object: the phone is told of each run once.
+        channels.automationSettled(automation.agentId, automation.deliver, outcome);
+      });
     },
     emitAutomations,
-    { fire: (skill, trigger) => harness.runSkill(skill, trigger === "schedule"), onChanged: emitSkills },
+    {
+      fire: (skill, trigger, settled) =>
+        harness.runSkill(skill, trigger === "schedule", (outcome) => {
+          settled(runFailure(outcome));
+          channels.automationSettled(skill.agentId, skill.trigger?.deliver, outcome);
+        }),
+      onChanged: emitSkills,
+    },
+    Date.now,
+    // A local box gets its model configuration from the app after it starts: a run fired before would fail.
+    () => config != null,
   );
   scheduler.start();
 
@@ -663,16 +734,20 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       }
       return next;
     },
-    updateAgentConfig: ({ id, instructions, model, isPinned, computer, memoryReview, backgroundSubagentApprovals }) => {
-      requireAgent(id);
-      return harness.patchAgent(id, {
+    updateAgentConfig: ({ id, instructions, model, fallbackModel, isPinned, computer, memoryReview, backgroundSubagentApprovals }) => {
+      const before = requireAgent(id);
+      const patched = harness.patchAgent(id, {
         ...(instructions != null ? { instructions } : {}),
         ...(model !== undefined ? { model } : {}),
+        ...(fallbackModel !== undefined ? { fallbackModel } : {}),
         ...(isPinned != null ? { isPinned } : {}),
         ...(computer != null ? { computer } : {}),
         ...(memoryReview != null ? { memoryReview } : {}),
         ...(backgroundSubagentApprovals != null ? { backgroundSubagentApprovals } : {}),
       });
+      // The meter shows the conversation's size for the model now in force.
+      if (model !== undefined && model !== before.model) harness.refreshContextUse(id);
+      return model !== undefined && model !== before.model ? (store.getAgent(id) ?? patched) : patched;
     },
     makeGroupChat: ({ name, description, memberAgentIds, humanMemberUserIds, clientNonce }) =>
       roomCall(() => {
@@ -697,7 +772,7 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     },
     copyAgent: ({ id }) => {
       const source = requireBot(id, "copy");
-      const agent = store.putAgent({ ...newAgent({ name: `${source.name} (copy)`, description: source.description, avatarShape: source.avatarShape, avatarColor: source.avatarColor }), instructions: source.instructions, model: source.model, computer: source.computer });
+      const agent = store.putAgent({ ...newAgent({ name: `${source.name} (copy)`, description: source.description, avatarShape: source.avatarShape, avatarColor: source.avatarColor }), instructions: source.instructions, model: source.model, ...(source.fallbackModel != null ? { fallbackModel: source.fallbackModel } : {}), computer: source.computer });
       upserted(agent);
       return { agent, transcript: [] };
     },
@@ -774,6 +849,14 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       if (agent.isGroup) rooms.startFresh(id);
       else harness.startFresh(id, sessionId ?? MAIN_SESSION);
       return null;
+    },
+    compactConversation: async ({ agentId: id, sessionId }) => {
+      requireAgent(id);
+      // As deliverMessage: a member's room session is its room's, and a thread only while it's there (not opened again).
+      if (sessionId?.startsWith("group:")) throw new CommandError(400, "A bot’s group chat session takes its messages from the group chat.", "send/refused");
+      if (sessionId != null && subagentOf(sessionId) != null) throw new CommandError(400, "A subagent’s conversation can’t be compacted.", "send/refused");
+      if (sessionId?.startsWith("task:")) threadCall(() => threads.ensure(id, sessionId));
+      return await harness.compactNow(id, sessionId ?? MAIN_SESSION);
     },
     answerCard: ({ agentId, entryId, value, sessionId }) => ({ accepted: harness.answerCard(agentId, entryId, value, sessionId ?? MAIN_SESSION) }),
     closeCard: ({ agentId, entryId, sessionId }) => ({ accepted: harness.closeCard(agentId, entryId, sessionId ?? MAIN_SESSION) }),
@@ -977,9 +1060,21 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
         const { memory, existing } = addMemory(store, id, text, "user", false);
         if (existing) throw new MemoryError("duplicate", memory.review?.action === "add" ? "That is already waiting for your review." : "That is already in this agent’s memory.");
       }),
-    updateAgentMemory: ({ id, memoryId, text }) => changeMemories(id, () => editMemory(store, id, memoryId, text, "user", false)),
-    deleteAgentMemory: ({ id, memoryId }) => changeMemories(id, () => store.deleteMemory(id, memoryId)),
-    reviewAgentMemory: ({ id, memoryId, approve }) => changeMemories(id, () => reviewMemory(store, id, memoryId, approve)),
+    // Text the user takes out of memory (an edit's old text, a deletion, a rejected proposal) stops
+    // being sent at once; what they add or approve reaches running conversations as a note.
+    updateAgentMemory: ({ id, memoryId, text }) =>
+      changeMemories(id, () => {
+        if (editMemory(store, id, memoryId, text, "user", false).outcome !== "unchanged") harness.userRemovedMemory(id);
+      }),
+    deleteAgentMemory: ({ id, memoryId }) =>
+      changeMemories(id, () => {
+        if (store.deleteMemory(id, memoryId) != null) harness.userRemovedMemory(id);
+      }),
+    reviewAgentMemory: ({ id, memoryId, approve }) =>
+      changeMemories(id, () => {
+        reviewMemory(store, id, memoryId, approve);
+        if (!approve) harness.userRemovedMemory(id);
+      }),
     listMyTemplates: () => store.listTemplates().flatMap((record) => templateView(store, record) ?? []),
     agentTemplate: ({ sourceAgentId }) => {
       const record = store.templateForAgent(sourceAgentId);
@@ -1018,6 +1113,13 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       emitAutomations(agent.id);
       emitMemories(agent.id);
       return { agent, setup, transcript: [] };
+    },
+    // From local midnight `days - 1` days ago (7 is today and the six days before it) to now.
+    usageSummary: ({ days }) => {
+      const since = new Date();
+      since.setHours(0, 0, 0, 0);
+      since.setDate(since.getDate() - (days - 1));
+      return usage.summary(since.getTime(), Date.now() + 1);
     },
     readAppsState: () => mcpState(),
     addMcpServer: ({ name, configJson }) => {
@@ -1260,6 +1362,27 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
         harness.pageChanged(agent.id, removed, "", "deleted", "user");
         return null;
       }),
+
+    // The phone channel (Settings): until it is built, or when its saved owners can't be opened, the
+    // state says so and the rest refuse.
+    channelsState: () => channels.state(),
+    linkWhatsApp: ({ mode }) => {
+      channels.link(mode);
+      return null;
+    },
+    unlinkWhatsApp: async () => {
+      await channels.unlink();
+      return null;
+    },
+    startPhonePairing: () => channels.startPairing(),
+    removePhoneOwner: ({ number }) => {
+      channels.removeOwner(number);
+      return null;
+    },
+    resetPhoneLink: async () => {
+      await channels.reset();
+      return null;
+    },
   };
 
   // ---- HTTP server ------------------------------------------------------------------------
@@ -1502,6 +1625,7 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     clearInterval(keepAlive);
     plugins.stopChecks();
     scheduler.stop();
+    void channels.stop();
     asyncTasks.stop();
     harness.shutdown();
     mcp.stopAll();
@@ -1527,14 +1651,26 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
   };
   applyTimeZone(config?.timeZone);
 
-  let closed = false;
+  /** Set by the first close(): every later call waits for the same stop. */
+  let closing: Promise<void> | null = null;
   return {
     port,
     configure: (next) => {
       const cloudChanged = JSON.stringify(config?.cloud ?? null) !== JSON.stringify(next.cloud);
-      config = next;
+      // A model's window, or the default model a bot without its own uses: the meters it changes show the new size.
+      const sizing = (models: BoxConfig["models"] | null | undefined) => JSON.stringify([models?.contextWindows ?? null, models?.defaultModel ?? null]);
+      const sizingChanged = config != null && sizing(config.models) !== sizing(next.models);
+      const first = config == null;
+      // The key stays in memory with the channel: never in what config() returns.
+      const { channelsKey, ...rest } = next;
+      config = rest;
+      // The box on this PC builds the phone channel at its first configure, before anything falls due.
+      if (first && options.channels !== "start") channels.start(channelsKeyFrom(channelsKey, log));
       applyTimeZone(next.timeZone);
       if (cloudChanged) broadcast("cloud-computer", cloud.status());
+      if (sizingChanged) for (const agent of store.rosterAgents()) harness.refreshContextUse(agent.id);
+      // What fell due while the box waited for its configuration is handled now, not at the next tick.
+      if (first) scheduler.tick();
     },
     config: () => config,
     listModels: (provider) => listModels(config?.models ?? null, provider, resolveDeps),
@@ -1548,11 +1684,15 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     mcpSignInChanged: (serverId) => mcp.restart(serverId),
     checkPluginUpdates: () => plugins.checkDue(),
     close: () => {
-      if (closed) return;
-      closed = true;
+      if (closing != null) return closing;
       clearInterval(keepAlive);
       plugins.stopChecks();
       scheduler.stop();
+      // The router stops the adapter, which asks the worker to save its session and exit, and the owners'
+      // ignored count is written. Only where close() gets to run: the box server's shutdown, or a SIGTERM on
+      // POSIX. On Windows the app kills the box process at once, and the session is as of the worker's last
+      // save (at most about a second old).
+      closing = channels.stop().catch(() => log("channels: the phone channel did not stop cleanly."));
       asyncTasks.stop();
       rooms.shutdown();
       harness.shutdown();
@@ -1564,6 +1704,44 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       server.closeAllConnections();
       bridgeServer?.close();
       bridgeServer?.closeAllConnections();
+      return closing;
     },
   };
+}
+
+/** The harness as the phone channel's router may use it: these six methods, bound, and nothing else. */
+export function routerHarness(harness: Harness): RouterDeps["harness"] {
+  return Object.freeze({
+    submitPrompt: harness.submitPrompt.bind(harness),
+    interrupt: harness.interrupt.bind(harness),
+    isRunning: harness.isRunning.bind(harness),
+    isAwaiting: harness.isAwaiting.bind(harness),
+    startFresh: harness.startFresh.bind(harness),
+    compactNow: harness.compactNow.bind(harness),
+  });
+}
+
+/** The store as the phone channel's router may read it. */
+export function routerStore(store: BoxStore): RouterDeps["store"] {
+  return Object.freeze({
+    rosterAgents: store.rosterAgents.bind(store),
+    getAgent: store.getAgent.bind(store),
+    entries: store.entries.bind(store),
+  });
+}
+
+/** A copy of an environment without the model and cloud secrets: what the WhatsApp worker runs with. */
+function scrubbedEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const copy = { ...env };
+  scrubSecretEnv(copy);
+  return copy;
+}
+
+/** The base64 key the app passes in configure, as the 32 bytes that seal the channel's files; anything else is no key. */
+function channelsKeyFrom(encoded: string | undefined, log: (line: string) => void): Buffer | null {
+  if (encoded == null) return null;
+  const key = Buffer.from(encoded, "base64");
+  if (key.length === 32) return key;
+  log("channels: the key passed in configure is not 32 bytes; the phone channel runs without one.");
+  return null;
 }

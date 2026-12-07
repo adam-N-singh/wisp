@@ -4,6 +4,7 @@
 import { z } from "zod";
 import { BROWSER_TOOL_NAMES, type BrowserPlanInfo, type BrowserRunReply } from "./agent-browser";
 import { type BotMarketplace, botTemplateInclude, botTemplateSchema, type BotTemplateFile, type BotTemplateView, type CreateAgentFromTemplateResult, type FetchedBotTemplate, shareIdSchema } from "./bot-template";
+import type { ChannelsState } from "./channels";
 import { defineEdge, event, method } from "./rpc/edge";
 import type { PermissionAsk } from "./gateway-protocol";
 import { CANVAS_ID_PATTERN, DOCUMENT_ID_PATTERN, type DocumentEditRight, type LibraryPage, MAX_PAGE_SOURCE, type PageChangedEvent, type PageDocument, type PageRevisionInfo } from "./pages";
@@ -55,8 +56,11 @@ import {
   type TranscriptEntry,
   type TranscriptEvent,
   type TranscriptPage,
+  type UsageSummary,
   type VoiceCapabilities,
   type VoiceTranscription,
+  CUSTOM_CONTEXT_WINDOW_MAX,
+  CUSTOM_CONTEXT_WINDOW_MIN,
 } from "./model";
 
 const agentId = z.string().min(1).max(200);
@@ -76,13 +80,14 @@ const browserTool = z.enum(BROWSER_TOOL_NAMES);
 /** A browser call's arguments as the model gave them; main reads each one itself. */
 const browserArgs = z.record(z.string(), z.unknown()).refine((args) => JSON.stringify(args).length <= 100_000, { message: "Arguments are too large." });
 const cronTrigger = z.object({ type: z.literal("cron"), schedule: z.string().min(9).max(120) });
-const automationSpec = z.object({ name: z.string().min(1).max(120), prompt: z.string().min(1).max(20000), trigger: cronTrigger, isEnabled: z.boolean().nullable().optional() });
+const resultDelivery = z.enum(["app", "phone", "both"]);
+const automationSpec = z.object({ name: z.string().min(1).max(120), prompt: z.string().min(1).max(20000), trigger: cronTrigger, isEnabled: z.boolean().nullable().optional(), catchUp: z.boolean().optional(), deliver: resultDelivery.optional() });
 const skillSpec = z.object({
   name: z.string().min(1).max(200),
   description: z.string().max(2000),
   body: z.string().max(200000),
   sourceRef: z.string().max(2048).nullable().optional(),
-  trigger: z.object({ isEnabled: z.boolean(), schedule: z.string().min(1).max(120) }).nullable(),
+  trigger: z.object({ isEnabled: z.boolean(), schedule: z.string().min(1).max(120), catchUp: z.boolean().optional(), deliver: resultDelivery.optional() }).nullable(),
 });
 const skillId = z.string().min(1).max(200);
 const memoryId = z.string().min(1).max(200);
@@ -256,12 +261,15 @@ export const mainEdge = defineEdge("main", {
     updateModelSettings: method<ModelSettings>().args(
       z.object({
         defaultModel: modelRef.optional(),
+        helperModel: modelRef.nullable().optional(),
+        fallbackModel: modelRef.nullable().optional(),
         reasoningEffort: reasoningEffort.optional(),
         temperature: z.number().min(0).max(2).nullable().optional(),
         webSearch: z.boolean().optional(),
         xSearch: z.boolean().optional(),
         xaiBaseUrl: z.string().url().optional(),
         customBaseUrl: z.string().url().optional(),
+        customContextWindow: z.number().int().min(CUSTOM_CONTEXT_WINDOW_MIN).max(CUSTOM_CONTEXT_WINDOW_MAX).nullable().optional(),
         openaiAuth: z.enum(["api-key", "chatgpt"]).optional(),
         claudeCodeExecutable: z.string().max(1024).nullable().optional(),
       }),
@@ -448,6 +456,7 @@ export const gatewayEdge = defineEdge("gateway", {
         id: agentId,
         instructions: z.string().max(20000).optional(),
         model: z.string().max(200).nullable().optional(),
+        fallbackModel: z.string().max(200).nullable().optional(),
         isPinned: z.boolean().optional(),
         computer: z.enum(["local", "cloud"]).optional(),
         memoryReview: z.boolean().optional(),
@@ -484,6 +493,13 @@ export const gatewayEdge = defineEdge("gateway", {
     deliverMessage: method<{ accepted?: boolean | null } | null>().args(sendPromptArgs),
     stopAgentRun: method<{ hadActiveRun: boolean }>().args(z.object({ id: agentId, sessionId: sessionId.optional() })),
     resetConversation: method<null>().args(z.object({ id: agentId, sessionId: sessionId.optional() })),
+    /**
+     * /compact. Summarises the conversation now, up to its newest user message; when it doesn't,
+     * `reason` says why (CompactResult). 409 ("compact.busy") while the session runs a turn; 400 for a
+     * group chat, a member's group session and a subagent; 404 for a thread that isn't there. A prompt
+     * sent meanwhile runs after it.
+     */
+    compactConversation: method<CompactResult>().args(z.object({ agentId, sessionId: sessionId.optional() })),
     answerCard: method<{ accepted: boolean } | null>().args(z.object({ agentId, entryId, value: z.string().max(20000), sessionId: sessionId.optional() })),
     closeCard: method<{ accepted: boolean }>().args(z.object({ agentId, entryId, sessionId: sessionId.optional() })),
     answerToolApproval: method<null>().args(z.object({ agentId, entryId, requestId: z.string().min(1), resolution: permissionResolution, sessionId: sessionId.optional() })),
@@ -604,6 +620,9 @@ export const gatewayEdge = defineEdge("gateway", {
     addAgentFromTemplate: method<CreateAgentFromTemplateResult>().args(
       z.object({ template: botTemplateSchema, name: z.string().trim().min(1).max(80).optional(), avatarShape: z.enum(AVATAR_SHAPES).optional(), avatarColor: z.enum(AVATAR_COLORS).optional() }),
     ),
+
+    /** What the model steps of the last `days` days used (today and the days before it, in the box's time zone): Settings → Usage. */
+    usageSummary: method<UsageSummary>().args(z.object({ days: z.number().int().min(1).max(366) })),
 
     readAppsState: method<McpState>().args(z.object({})),
     addMcpServer:method<McpState>().args(z.object({ name: z.string().min(1).max(80), configJson: z.string().min(2).max(20000) })),
@@ -726,6 +745,23 @@ export const gatewayEdge = defineEdge("gateway", {
     restorePageRevision: method<PageDocument>().args(z.object({ locator: pageLocator, revision: pageRevision, baseRevision: pageRevision })),
     /** Deletes the page and its revisions; its card stays, marked deleted. */
     deletePage: method<null>().args(z.object({ locator: pageLocator })),
+
+    /** The phone channel (WhatsApp as a linked device) as Settings shows it. */
+    channelsState: method<ChannelsState>().args(z.object({})),
+    /** Starts linking WhatsApp in this mode (kept once the link succeeds; otherwise the earlier mode comes back); the state shows the QR to scan. */
+    linkWhatsApp: method<null>().args(z.object({ mode: z.enum(["dedicated", "self"]) })),
+    /** Logs the linked device out (while still pairing, only stops it). */
+    unlinkWhatsApp: method<null>().args(z.object({})),
+    /** A new six-digit code a phone sends to the linked number to become an owner. */
+    startPhonePairing: method<{ code: string; expiresAt: number }>().args(z.object({})),
+    /** Removes every owner with this number. */
+    removePhoneOwner: method<null>().args(z.object({ number: z.string().min(5).max(20) })),
+    /**
+     * Starts the phone channel over: stops the worker, deletes the saved session, owners and mode, and
+     * leaves it off with no owners. Works in any state, and is the only way out when the saved pairing can't be
+     * opened on this PC. (No logout on WhatsApp's side: the phone may list the device until it is removed there.)
+     */
+    resetPhoneLink: method<null>().args(z.object({})),
   },
   events: {
     "cloud-computer": event<CloudComputerStatus>(),
@@ -748,6 +784,8 @@ export const gatewayEdge = defineEdge("gateway", {
     "gateway-link": event<{ state: "connected" | "down" }>(),
     /** A page was made, changed (its title too), restored or deleted. */
     "page-changed": event<PageChangedEvent>(),
+    /** The phone channel's state changed (its link, owners, pairing, ignored count). */
+    channels: event<ChannelsState>(),
   },
 });
 
@@ -778,6 +816,16 @@ export const coordinatorMainEdge = defineEdge("coordinator-main", {
 // ---------------------------------------------------------------------------
 // main -> box host
 
+/**
+ * What /compact did: `compacted` when it wrote a compaction entry; otherwise why not. "nothing-yet": the
+ * conversation is too short to compact; "nothing-new": nothing was said since its latest summary;
+ * "stopped": it was stopped or the conversation started fresh; "claude-code": Claude Code keeps its own context.
+ */
+export interface CompactResult {
+  compacted: boolean;
+  reason?: "nothing-yet" | "nothing-new" | "stopped" | "claude-code";
+}
+
 /** Model access as the box sees it: only connected providers, with their credentials. */
 export interface BoxModelConfig {
   defaultModel: ModelRef;
@@ -792,6 +840,12 @@ export interface BoxModelConfig {
   webSearch?: boolean;
   /** xAI's X search, with web search on; on unless false. */
   xSearch?: boolean;
+  /** Context window overrides in tokens, keyed by formatModelRef ("provider:model"); they win over the built-in table. */
+  contextWindows?: Record<string, number>;
+  /** The model for summaries and other background work; null or absent: each bot's own model. */
+  helperModel?: ModelRef | null;
+  /** The model that answers for the rest of a turn when a bot's own model can't; null or absent: none. */
+  fallbackModel?: ModelRef | null;
 }
 
 export interface BoxCloudConfig {
@@ -828,6 +882,9 @@ const boxModelConfig = z.object({
   claudeCode: z.object({ executable: z.string() }).nullable(),
   webSearch: z.boolean().optional(),
   xSearch: z.boolean().optional(),
+  contextWindows: z.record(z.string(), z.number().int().positive()).optional(),
+  helperModel: modelRef.nullable().optional(),
+  fallbackModel: modelRef.nullable().optional(),
 });
 
 const boxConfigArgs = z.object({
@@ -837,9 +894,15 @@ const boxConfigArgs = z.object({
   timeZone: z.string().max(100).nullable().optional(),
 });
 
+/**
+ * What main sends the box on this PC: the configuration, plus the key (base64, 32 bytes) that seals
+ * the phone channel's files. Never on the admin edge: a box server writes what it is pushed to disk.
+ */
+export type BoxControlConfig = BoxConfig & { channelsKey?: string };
+
 export const boxControlEdge = defineEdge("box-control", {
   methods: {
-    configure: method<void>().args(boxConfigArgs),
+    configure: method<void>().args(boxConfigArgs.extend({ channelsKey: z.string().max(100).optional() })),
     listModels: method<ModelChoice[]>().args(z.object({ provider: providerId })),
     /** What main needs to sign in to an HTTP MCP server. */
     mcpSignInTarget: method<McpSignInTarget>().args(z.object({ serverId: mcpServerId })),

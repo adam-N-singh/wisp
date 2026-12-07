@@ -17,14 +17,15 @@
 // Claude Code CLI instead (claude-code.ts).
 //
 // The agent's skills (skills.ts) are listed by name and description in its
-// system prompt, with load_skill to read one. A prompt that runs a skill
+// system prompt, with load_skill to read one (always offered, so a conversation
+// can load a skill saved after it started). A prompt that runs a skill
 // ("/<command>", Run now, or its schedule) keeps a copy of the skill on its
 // message, so the conversation rebuilds the same way after the skill changes.
 //
-// The agent's memory (memory.ts) is in its system prompt too. A run reads it
-// once per turn, so a memory saved mid-turn doesn't change the prompt under the
-// turn's later steps (their prompt cache and thinking blocks depend on it); the
-// agent sees the save in its tool result, and the next turn's prompt lists it.
+// The agent's memory (memory.ts) is in its system prompt too. The system prompt
+// and tool list are a snapshot its conversation took (prompt-snapshot.ts), so a
+// memory or skill saved meanwhile doesn't change them (the prompt cache and
+// thinking blocks depend on them); a fresh conversation's prompt lists it.
 //
 // A reply's quote is part of the user message the model sees. Reactions and
 // Good / Bad votes change an entry after the fact (`annotate`, message-actions.ts)
@@ -59,22 +60,26 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { extname, join, posix, win32 } from "node:path";
-import type { BoxModelConfig } from "../shared/edges";
+import type { ChannelId } from "../shared/channels";
+import type { BoxModelConfig, CompactResult } from "../shared/edges";
 import {
   type AgentMemory,
   type AgentSummary,
   type AgentTodo,
   type Automation,
   type ChoiceOption,
+  type CompactionEntry,
   type EventEntry,
   formatModelRef,
   type InvokedSkill,
   type LocalToolPermissionAsk,
   MAIN_SESSION,
   type MessageEntry,
+  type ModelRef,
   type NoticeEntry,
   type PageMessage,
   parseModelRef,
+  PROVIDER_LABELS,
   qualifiedSkillCommand,
   type SendMessageEntry,
   type Skill,
@@ -82,38 +87,77 @@ import {
   subagentOf,
   type ToolCallEntry,
   type TranscriptEntry,
+  type UsageKind,
   type UserAttachmentEntry,
   type VoiceMemo,
 } from "../shared/model";
 import { BROWSER_TOOL_NAMES } from "../shared/agent-browser";
 import type { LocalMachine, LocalToolDescriptor, PermissionAsk, ToolApproval, ToolResult } from "../shared/gateway-protocol";
 import { mimeFor } from "../shared/mime";
-import { type DocumentEditRight, MAX_PAGE_SOURCE, type PageAuthor, type PageChangedEvent, pageEditsNote, pageId } from "../shared/pages";
+import { type DocumentEditRight, type PageAuthor, type PageChangedEvent, pageEditsNote, pageId } from "../shared/pages";
 import type { AsyncTasks } from "./async-tasks";
 import { BOX_TOOLS } from "./box-tools";
 import type { ClaudeCodeEngine, EngineHost, SubagentWriter } from "./claude-code";
 import { type CloudComputer, type CloudConfig, cloudWorkspace } from "./cloud-computer";
 import { CLOUD_TOOLS, cloudToolSpecs } from "./cloud-tools";
-import { type ConvItem, type ImagePart, mergeSources, ModelError, type ResolveDeps, type ResolvedModel, resolveModel, streamModel, type ToolCall, type ToolResultItem, type ToolSpec, type UserPart } from "./models";
+import {
+  compactAt,
+  CURRENT_REQUEST_HEADING,
+  estimateTokens,
+  fallbackSummary,
+  HELPER_BACKOFF_MS,
+  latestCompaction,
+  planCompaction,
+  renderForSummary,
+  requestChars,
+  type SizedItem,
+  SUMMARY_SYSTEM,
+  summaryMaxChars,
+  summaryMaxOutputTokens,
+  summaryUser,
+} from "./compaction";
+import {
+  budgetStart,
+  CONTEXT_CHAR_BUDGET,
+  conversationItems,
+  itemChars,
+  outputLimit,
+  type PendingMessage,
+  pendingItem,
+  readByModel,
+  readItems,
+  type StepItem,
+  stubbed,
+  summaryBlock,
+  toolResultText,
+  truncateMiddle,
+  type UserItem,
+  windowDropped,
+  withSummary,
+} from "./conversation-items";
+import { callHelper, helperRef } from "./helper";
+import { CommandError } from "./http";
+import { BLOCKED_MESSAGE, LoopGuard, STOP_AFTER_BLOCKED } from "./loop-guard";
+import { type ConvItem, type ImagePart, mergeSources, ModelError, type ModelRequest, type ResolveDeps, type ResolvedModel, resolveModel, streamModel, type ToolCall, type ToolResultItem, type ToolSpec, type UserPart } from "./models";
+import { classifyModelError, STEP_RETRY_DELAYS_MS, waitUnlessAborted } from "./models/errors";
+import { contextWindow, DEFAULT_CONTEXT_WINDOW } from "./models/windows";
+import { type WatchdogLimits, watchdogFor, watched } from "./models/watchdog";
 import type { McpManager } from "./mcp";
 import { memoryInstructions } from "./memory";
 import { clipQuote, MessageActionError, quoteOf, replyContext, replyRoleOf } from "./message-actions";
 import { OutlineTracker } from "./outline";
+import { applyDelta, contextNotesText, conversationKey, type LearnedState, learnedDiffers, learnedNotes, learnedState, type PromptSnapshot, snapshotReason, toolsKey } from "./prompt-snapshot";
 import { libraryPage, pageCard, pageEditsSince } from "./pages";
-import { invokedSkillText, MAX_SKILL_BODY, skillForPrompt } from "./skills";
+import { invokedSkillText, skillForPrompt } from "./skills";
 import type { BoxStore, HeldSeqs, PageRecord } from "./store";
 import { type SubagentLimits, Subagents } from "./subagents";
+import type { UsageLog } from "./usage";
 
 const MAX_STEPS = 40;
 const STREAM_EMIT_MS = 50;
-const MODEL_OUTPUT_LIMIT = 20_000;
-/** load_skill's result is a skill's whole instructions and read_document's a whole document, which the model must read uncut. */
-const outputLimit = (tool: string) => (tool === "load_skill" ? MAX_SKILL_BODY + 1_000 : tool === "read_document" || tool === "read_canvas" ? MAX_PAGE_SOURCE + 1_000 : MODEL_OUTPUT_LIMIT);
 const STORED_OUTPUT_LIMIT = 100_000;
 /** What a tool call's entry keeps of its output: at least what the model reads of it. */
 const storedLimit = (tool: string) => Math.max(STORED_OUTPUT_LIMIT, outputLimit(tool));
-const CONTEXT_CHAR_BUDGET = 400_000;
-const IMAGE_CHAR_COST = 6_000;
 const INLINE_TEXT_ATTACHMENT_LIMIT = 200_000;
 const INLINE_IMAGE_LIMIT = 8 * 1024 * 1024;
 const CLAUDE_CONTEXT_LIMIT = 30_000;
@@ -137,6 +181,8 @@ const CHILD_REFUSED: Record<string, string> = {
 };
 /** Box tools that change nothing, all an explore subagent gets of them. */
 const READ_ONLY_BOX_TOOLS = new Set(["read_document", "read_canvas", "web_fetch", "list_automations", "load_skill"]);
+/** Box tools that change something, but nothing a failing call could be waiting for: their success leaves the loop guard's counts. */
+const GUARD_UNCHANGING_BOX_TOOLS = new Set(["todo_write", "ask_user"]);
 
 export type NewEntry<T> = Omit<T, "id" | "seq" | "turn" | "step" | "timestampMs">;
 type Resolution = "allow-once" | "always" | "deny" | "never";
@@ -175,6 +221,18 @@ export interface HarnessDeps {
   sessions?: SessionHooks;
   /** Subagents' limits, when not the usual ones (tests). */
   subagentLimits?: Partial<SubagentLimits>;
+  /** How many characters of the conversation a request holds, when not the model's window's (budgetFor; tests). */
+  contextCharBudget?: number;
+  /** The waits before each retry of a failed model step, when not STEP_RETRY_DELAYS_MS (tests); as many retries as waits. */
+  retryDelaysMs?: number[];
+  /** How long a model stream may stay silent, when not watchdogFor's limits (tests). */
+  watchdog?: Partial<WatchdogLimits>;
+  /** The model stream, when not streamModel (tests: an event order no provider adapter sends). */
+  streamModel?: typeof streamModel;
+  /** Where each model attempt's tokens are written (Settings → Usage); none without. */
+  usage?: UsageLog;
+  /** The clock a helper's backoff after a failed summary is timed by, when not Date.now (tests). */
+  now?: () => number;
   emit(channel: string, payload: unknown): void;
   log(line: string): void;
 }
@@ -250,9 +308,6 @@ interface Run {
   nextStep: number;
   clientNonce: string;
   pendingInput: boolean;
-  /** The agent's memories as its system prompt lists them, read when `memoryTurn` started. */
-  memories: AgentMemory[];
-  memoryTurn: number;
   /** Pages this run wrote: the user can't edit them until it ends. */
   pagesWritten: Set<string>;
   /** The first turn it ran; runTurn reads what it wrote from there. */
@@ -263,6 +318,24 @@ interface Run {
   settled: Array<(outcome: TurnOutcome) => void>;
   /** A prompt that came in after the run was stopped: a run of its own answers it once this one has wound down. */
   next?: { turn: number; clientNonce: string; settled: Array<(outcome: TurnOutcome) => void> };
+  /** The fallback model answering for the rest of `turn`, after the agent's own model couldn't; the next turn tries its own again. */
+  fallback?: { turn: number; model: ResolvedModel };
+  /** The run's failing tool calls, so the same one isn't repeated without end. */
+  guard: LoopGuard;
+  /** The turn `guard` counts refused calls for. */
+  guardTurn: number;
+  /** The turn a too-long error was answered with a compaction in: a second one in that turn fails it. */
+  compactTurn?: number;
+  /**
+   * The turn the run was on when a quiet note first moved it on since the user's last message: from
+   * there on, only quiet notes changed `turn`, so a fallback chosen meanwhile answers the current one.
+   */
+  quietFrom?: number;
+  /**
+   * A compaction the user asked for (/compact, compactNow): it sends no model step, so a prompt or a
+   * wake that comes in meanwhile is queued in `next`, as for a stopped run, and runs once it is over.
+   */
+  manual?: true;
 }
 
 type Waiter = { c: Conversation; entryId: string; kind: "permission" | "widget"; resolve: (value: string) => void; reject: (error: Error) => void };
@@ -275,13 +348,58 @@ type Waiter = { c: Conversation; entryId: string; kind: "permission" | "widget";
  */
 const STEP_SEQS = 1_000;
 
-type StepOutcome = { text: string; calls: Array<{ call: ToolCall; entry: ToolCallEntry }>; failed: string | null; retry?: boolean };
+/** `tooLong`: the request was too long for the model and the step wrote nothing; run() compacts and sends the step again, once a turn. */
+type StepOutcome = { text: string; calls: Array<{ call: ToolCall; entry: ToolCallEntry }>; failed: string | null; retry?: boolean; tooLong?: unknown };
+
+/** What the user sees while the helper writes a compaction's summary. */
+const SUMMARISING = "Summarising earlier messages";
+/** The most of the current request a summary repeats word for word, when the cut falls inside its turn. */
+const CURRENT_REQUEST_CHARS = 4_000;
+/**
+ * Where a compaction is made: the run's signal, the turn it writes in, and the turn the run started on
+ * (`firstTurn`, for a run's compaction; none for compactNow): a cut inside a request the run answers keeps
+ * that request word for word.
+ */
+type CompactAt = { signal: AbortSignal; turn: number; firstTurn?: number };
+/** The wait before a summary's one retry (a repair's is never retried). */
+const SUMMARY_RETRY_DELAYS_MS = [2_000];
+/** Reads every long tool result as a stub: what itemChars gives through it is an item with all of them stubbed. */
+const STUB_EVERY_RESULT: CompactionEntry = { kind: "compaction", id: "", seq: 0, turn: 0, step: 0, timestampMs: 0, stubBeforeSeq: Number.MAX_SAFE_INTEGER, keptFromSeq: null, summary: null, model: null, tokensBefore: 0, tokensAfter: 0 };
+
+/** What a model step sends: taken once, so a retry sends the same request. */
+type StepRequest = Pick<ModelRequest, "system" | "items" | "tools">;
 
 class Interrupted extends Error {
   constructor() {
     super("interrupted");
     this.name = "Interrupted";
   }
+}
+
+/** The request is too long for the model even after a compaction (or none could be made): `cause` is the provider's error. */
+class TooLong extends Error {
+  constructor(override readonly cause: unknown) {
+    super("This conversation is too long for the model and could not be shortened further. Start fresh to continue.");
+    this.name = "TooLong";
+  }
+}
+
+/** A model step's request failed; `wrote` when the step had already written reply text, reasoning or a tool call. */
+class StepError extends Error {
+  constructor(override readonly cause: unknown, readonly wrote: boolean) {
+    super(describeError(cause));
+    this.name = "StepError";
+  }
+}
+
+/**
+ * A model step's failure as the turn reports it: a provider's error as it is; a connection that
+ * failed before any answer (fetch's bare "fetch failed") in the classifier's words.
+ */
+function reportable(cause: unknown): unknown {
+  if (cause instanceof ModelError) return cause;
+  const failure = classifyModelError(cause);
+  return failure.kind === "network" ? new Error(failure.message, { cause }) : cause;
 }
 
 const preview = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, 200);
@@ -296,6 +414,8 @@ export function publicEntry<T extends TranscriptEntry>(entry: T): T {
 export class Harness {
   /** By conversation key. */
   private runs = new Map<string, Run>();
+  /** The conversations whose run waits on the helper writing a summary (summarise). */
+  private summarising = new Set<string>();
   /** By conversation key, then requestId (permission cards) or entryId (widgets). */
   private waiters = new Map<string, Waiter>();
   private emitted = new Set<string>();
@@ -313,6 +433,8 @@ export class Harness {
   private closing = false;
   /** What a session's own card or question waits for the user for, by conversation key (see waitingFor). */
   private ownAwaiting = new Map<string, NonNullable<AgentSummary["awaitingUserResponse"]>>();
+  /** Why a session's prompt snapshot was dropped (resetPrompt), by conversation key, until its next one is taken. */
+  private promptResets = new Map<string, PromptSnapshot["reason"]>();
 
   constructor(private readonly deps: HarnessDeps) {
     this.recoverInterruptedEntries();
@@ -359,6 +481,14 @@ export class Harness {
     return [...this.waiters.values()].some((waiter) => waiter.c.key === c.key) || this.subagents.awaitingFor(agentId, sessionId, { foregroundOnly: true }) != null;
   }
 
+  /**
+   * The session's run waits on the helper model writing a summary of its earlier messages: only while
+   * that request is out. A group chat member's deadline pauses meanwhile, as for an approval.
+   */
+  isSummarising(agentId: string, sessionId: string = MAIN_SESSION): boolean {
+    return this.summarising.has(conversation(agentId, sessionId).key);
+  }
+
   // ---- public operations ----------------------------------------------------------
 
   /**
@@ -385,6 +515,8 @@ export class Harness {
       sessionId?: string;
       /** In a member's group session: the room's last entry the message brings it up to. */
       roomThroughSeq?: number;
+      /** The messaging channel it was sent from (with `source` "channel"). */
+      via?: ChannelId;
     },
     settled?: (outcome: TurnOutcome) => void,
   ): boolean {
@@ -404,6 +536,12 @@ export class Harness {
     const entries = store.entries(agentId, c.sessionId);
     const previous = entries.findLast((entry) => entry.kind === "message" && entry.role === "user");
     const pageEdits = pageEditsSince(store, agentId, previous?.timestampMs ?? entries[0]?.timestampMs ?? Date.now());
+    // What the agent learned outside the conversation since its model was last told.
+    const invoked = skill != null ? { id: skill.id, name: skill.name, body: skill.body } : undefined;
+    const contextNotes = this.contextNotesFor(c, row, {
+      message: { content: input.prompt, ...(invoked != null ? { skill: invoked } : {}), ...(quote.length > 0 ? { replyQuote: quote } : {}), pageEdits },
+      attachments: recording != null ? 0 : input.attachmentPaths.length,
+    });
     const turn = store.nextTurn(agentId, c.sessionId);
     const message = this.create<MessageEntry>(c, turn, 0, {
       kind: "message",
@@ -412,10 +550,12 @@ export class Harness {
       isStreaming: false,
       ...(nonce != null ? { clientNonce: nonce } : {}),
       source: input.source,
-      ...(skill != null ? { skill: { id: skill.id, name: skill.name, body: skill.body } } : {}),
+      ...(input.via != null ? { via: input.via } : {}),
+      ...(invoked != null ? { skill: invoked } : {}),
       ...(recording != null && input.voiceMemo != null ? { voiceMemo: this.voiceMemo(recording, input.attachmentNames[0], input.voiceMemo) } : {}),
       ...(quote.length > 0 ? { replyQuote: quote, ...(replied != null ? { replyTo: replied.id, replyRole: replyRoleOf(replied) } : {}) } : {}),
       ...(pageEdits.length > 0 ? { pageEdits } : {}),
+      ...(contextNotes.length > 0 ? { contextNotes } : {}),
       ...(input.roomThroughSeq != null ? { roomThroughSeq: input.roomThroughSeq } : {}),
     });
     this.commit(c, message);
@@ -453,13 +593,14 @@ export class Harness {
     }
     const run = this.runs.get(c.key);
     const told = settled != null ? [settled] : [];
-    if (run != null && !run.abort.signal.aborted) {
+    if (run != null && !run.abort.signal.aborted && run.manual == null) {
       run.pendingInput = true;
       run.turn = turn;
+      run.quietFrom = undefined;
       run.clientNonce = nonce ?? run.clientNonce;
       run.settled.push(...told);
     } else if (run != null) {
-      // Stopped (or started fresh) and still winding down: the prompt is the next run's, not this one's.
+      // Stopped (or started fresh) and still winding down, or compacting on request: the prompt is the next run's, not this one's.
       run.next = { turn, clientNonce: nonce ?? message.id, settled: [...(run.next?.settled ?? []), ...told] };
     } else {
       void this.run(c, turn, nonce ?? message.id, told);
@@ -486,10 +627,12 @@ export class Harness {
     const c = conversation(agentId, sessionId);
     return new Promise((resolve) => {
       const running = this.runs.get(c.key);
-      if (running != null) return (running.next ?? running).settled.push(resolve);
+      // A compaction on request runs no turn: one is queued after it for what the session holds.
+      if (running != null && (running.manual == null || running.next != null)) return (running.next ?? running).settled.push(resolve);
       const last = this.deps.store.entries(agentId, sessionId).findLast((entry): entry is MessageEntry => entry.kind === "message" && entry.role === "user");
       if (last == null) return resolve({ outcome: "success", texts: [] });
-      void this.run(c, last.turn, last.clientNonce ?? last.id, [resolve]);
+      if (running != null) running.next = { turn: last.turn, clientNonce: last.clientNonce ?? last.id, settled: [resolve] };
+      else void this.run(c, last.turn, last.clientNonce ?? last.id, [resolve]);
     });
   }
 
@@ -524,15 +667,23 @@ export class Harness {
     if (!this.subagents.takesNotes(agentId, sessionId)) return;
     const target = sessionId !== MAIN_SESSION && this.deps.store.sessionIds(agentId).includes(sessionId) ? sessionId : MAIN_SESSION;
     const c = conversation(agentId, target);
+    const contextNotes = this.contextNotesFor(c, row, { message: { content: text }, attachments: 0 });
     const turn = this.deps.store.nextTurn(agentId, target);
-    const message = this.create<MessageEntry>(c, turn, 0, { kind: "message", role: "user", content: text, isStreaming: false, suppressed: "quiet-wake" });
+    const message = this.create<MessageEntry>(c, turn, 0, { kind: "message", role: "user", content: text, isStreaming: false, suppressed: "quiet-wake", ...(contextNotes.length > 0 ? { contextNotes } : {}) });
     this.commit(c, message);
     const run = this.runs.get(c.key);
-    if (run != null && !run.abort.signal.aborted) {
+    if (run != null && !run.abort.signal.aborted && run.manual == null) {
       run.pendingInput = true;
+      // Only the user's message starts a new turn for the fallback and the loop guard: a quiet note
+      // carries them on, so a fallback in use isn't dropped and the guard's counts aren't reset; nor
+      // is a compaction for a too-long error made again in the same turn.
+      if (run.fallback?.turn === run.turn) run.fallback.turn = turn;
+      if (run.guardTurn === run.turn) run.guardTurn = turn;
+      if (run.compactTurn === run.turn) run.compactTurn = turn;
+      run.quietFrom ??= run.turn;
       run.turn = turn;
     } else if (run != null) {
-      // A subagent stopping isn't run again for it.
+      // Stopped, or compacting on request. A subagent stopping isn't run again for it.
       if (wake && subagentOf(target) == null) run.next ??= { turn, clientNonce: message.id, settled: [] };
     } else if (wake) {
       if (target !== MAIN_SESSION && this.hooks(target)?.wake?.(agentId, target) === true) return;
@@ -541,10 +692,10 @@ export class Harness {
   }
 
   /** Sends a skill to its agent as the prompt "/<command>" ("/<plugin>:<skill>" for a plugin's) carrying its instructions; false when the agent is gone. */
-  runSkill(skill: Skill, scheduled: boolean): boolean {
+  runSkill(skill: Skill, scheduled: boolean, settled?: (outcome: TurnOutcome) => void): boolean {
     const row = this.deps.store.getAgent(skill.agentId);
     if (row == null || row.isGroup) return false;
-    return this.submitPrompt(skill.agentId, { prompt: `/${skill.source === "plugin" ? qualifiedSkillCommand(skill.name) : skillCommand(skill.name)}`, attachmentPaths: [], attachmentNames: [], clientNonce: null, source: scheduled ? "automation" : "user", skill });
+    return this.submitPrompt(skill.agentId, { prompt: `/${skill.source === "plugin" ? qualifiedSkillCommand(skill.name) : skillCommand(skill.name)}`, attachmentPaths: [], attachmentNames: [], clientNonce: null, source: scheduled ? "automation" : "user", skill }, settled);
   }
 
   /** Stops the session's run and what it waits for; without a session, every one of the agent's. */
@@ -556,6 +707,12 @@ export class Harness {
       if (!mine(run.c)) continue;
       run.abort.abort();
       stopped = true;
+      // Stop during /compact stops what was queued behind it too (its message stays); one sent after this runs.
+      if (run.manual != null && run.next != null) {
+        const queued = run.next;
+        run.next = undefined;
+        for (const settle of queued.settled) settle({ outcome: "cancelled", texts: [] });
+      }
     }
     for (const [key, waiter] of [...this.waiters]) {
       if (mine(waiter.c)) {
@@ -574,18 +731,14 @@ export class Harness {
     waiter.resolve(resolution);
   }
 
+  /** Answers a question card; false (and nothing changes) for anything else, a permission request above all. */
   answerCard(agentId: string, entryId: string, value: string, sessionId: string = MAIN_SESSION): boolean {
-    const c = conversation(agentId, sessionId);
-    if (!this.waiters.has(this.waiterKey(c, entryId))) return false;
-    this.settleWidget(c, entryId, { respondedValue: value }, value);
-    return true;
+    return this.settleWidget(conversation(agentId, sessionId), entryId, { respondedValue: value }, value);
   }
 
+  /** Dismisses a question card; false (and nothing changes) for anything else, a permission request above all. */
   closeCard(agentId: string, entryId: string, sessionId: string = MAIN_SESSION): boolean {
-    const c = conversation(agentId, sessionId);
-    if (!this.waiters.has(this.waiterKey(c, entryId))) return false;
-    this.settleWidget(c, entryId, { widgetDismissed: true }, "(the user dismissed the question)");
-    return true;
+    return this.settleWidget(conversation(agentId, sessionId), entryId, { widgetDismissed: true }, "(the user dismissed the question)");
   }
 
   /**
@@ -654,9 +807,20 @@ export class Harness {
   startFresh(agentId: string, sessionId: string = MAIN_SESSION): void {
     const c = conversation(agentId, sessionId);
     this.interrupt(agentId, c.sessionId);
+    // A prompt (or a wake) queued behind the stopped run or a /compact was the old conversation's: its
+    // message goes with the transcript, so it never runs. One sent after this still queues as usual.
+    const running = this.runs.get(c.key);
+    const queued = running?.next;
+    if (running != null) running.next = undefined;
+    for (const settle of queued?.settled ?? []) settle({ outcome: "cancelled", texts: [] });
     // The subagents it started go with the conversation.
     this.subagents.parentGone(agentId, c.sessionId);
     this.ownAwaiting.delete(c.key);
+    // The fresh conversation's first snapshot is a new one's, whatever dropped the old one.
+    this.promptResets.delete(c.key);
+    this.deps.store.setPromptSnapshot(agentId, c.sessionId, undefined);
+    // The last request's size and the helper's backoff were the old conversation's.
+    this.deps.store.patchSessionState(agentId, c.sessionId, { lastInput: undefined, compaction: undefined });
     const ordered = this.deps.store.clearTranscript(agentId, c.sessionId);
     this.deps.store.setTodos(agentId, [], c.sessionId);
     this.deps.emit("transcript", { type: "cleared", agentId, ordered });
@@ -668,7 +832,56 @@ export class Harness {
     }
     this.deps.emit("outline", this.outline.cleared(agentId));
     this.deps.emit("todos", { agentId, todos: [] });
-    this.patch(c, { lastEntry: null, lastMessageId: null, newestEntryId: undefined, lastMessagePreview: undefined, hasUnread: false, unreadCount: 0, awaitingUserResponse: null, claudeCodeSession: null });
+    this.patch(c, { lastEntry: null, lastMessageId: null, newestEntryId: undefined, lastMessagePreview: undefined, hasUnread: false, unreadCount: 0, awaitingUserResponse: null, claudeCodeSession: null, contextUse: undefined });
+  }
+
+  /**
+   * Compacts the session's conversation now (/compact), whatever its size: what comes before its newest
+   * user message is summarised (by the helper model, or while it fails, without it) and its long old tool
+   * results are stubbed. `compacted` when it wrote a compaction entry; otherwise `reason` says why not:
+   * nothing to compact yet, nothing new since the latest summary (no message after it), stopped, or a bot
+   * on Claude Code, which keeps its own context. Refused while the session runs a turn ("compact.busy",
+   * an expected refusal). Meanwhile it counts as the session's run, so it can be stopped, and a prompt
+   * sent meanwhile waits and runs after it.
+   */
+  async compactNow(agentId: string, sessionId: string = MAIN_SESSION): Promise<CompactResult> {
+    const row = this.requireAgent(agentId);
+    if (row.isGroup && sessionId === MAIN_SESSION) throw new CommandError(400, "A group chat can’t be compacted: each bot in it keeps its own conversation.", "send/refused");
+    if (subagentOf(sessionId) != null) throw new CommandError(400, "A subagent’s conversation can’t be compacted.", "send/refused");
+    const session = conversation(agentId, sessionId);
+    if (this.runs.has(session.key)) throw new CommandError(409, "Wait until the agent has finished.", "compact.busy");
+    const resolution = this.resolveFor(agentId);
+    if (!resolution.ok) throw new CommandError(400, resolution.reason, "send/refused");
+    if (resolution.model.kind === "claude-code") return { compacted: false, reason: "claude-code" };
+    // Summarised already, and nothing said since: another summary would only summarise the summary.
+    const entries = this.deps.store.entries(agentId, sessionId);
+    const latest = latestCompaction(entries);
+    // What is new is looked for after the entry that made the cut: the earliest with its cut (a stub-only entry carries the cut
+    // forward, and a repair writes it again with a new summary), or with no cut, the earliest with the same summary.
+    const sameCut = (entry: CompactionEntry) => (latest?.keptFromSeq != null ? entry.keptFromSeq === latest.keptFromSeq : entry.keptFromSeq == null && entry.summary === latest?.summary);
+    const summarisedAt = latest?.summary == null ? null : entries.reduce((seq, entry) => (entry.kind === "compaction" && sameCut(entry) ? Math.min(seq, entry.seq) : seq), latest.seq);
+    if (summarisedAt != null && !entries.some((entry) => entry.seq > summarisedAt && readByModel(entry))) return { compacted: false, reason: "nothing-new" };
+
+    const c: Conversation = { ...session, epoch: this.deps.store.ordered(agentId, sessionId).epoch };
+    const turn = this.deps.store.nextTurn(agentId, sessionId);
+    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce: "", pendingInput: false, pagesWritten: new Set(), firstTurn: turn, settled: [], tokens: 0, guard: new LoopGuard(), guardTurn: turn, manual: true };
+    this.runs.set(c.key, run);
+    this.patch(c, { isRunning: true, currentActivity: { kind: "thinking" } });
+    try {
+      if (await this.compactIfNeeded(c, { signal: run.abort.signal, turn }, resolution.model, { manual: true })) return { compacted: true };
+      return { compacted: false, reason: run.abort.signal.aborted || !this.current(c) ? "stopped" : "nothing-yet" };
+    } finally {
+      this.runs.delete(c.key);
+      if (this.deps.store.getAgent(agentId) != null) this.patch(c, { isRunning: false, currentActivity: undefined });
+      this.sessionLive.delete(c.key);
+      // A prompt sent meanwhile gets its run now, as one sent while a run winds down does.
+      if (run.next != null && this.deps.store.getAgent(agentId) != null && !this.gone.has(c.key)) void this.run(session, run.next.turn, run.next.clientNonce, run.next.settled);
+      else {
+        for (const settle of run.next?.settled ?? []) settle({ outcome: "cancelled", texts: [] });
+        // As a run's end does: a thread marked as finished meanwhile tells its chat now.
+        if (c.sessionId !== MAIN_SESSION && this.current(c)) this.hooks(c.sessionId)?.settled?.(agentId, c.sessionId);
+      }
+    }
   }
 
   /** Adds an entry to a session's transcript from outside its runs (what a group chat posts), as a turn of its own. */
@@ -692,6 +905,7 @@ export class Harness {
     this.interrupt(agentId, sessionId);
     this.subagents.parentGone(agentId, sessionId);
     this.ownAwaiting.delete(c.key);
+    this.promptResets.delete(c.key);
     this.deps.store.deleteSession(agentId, sessionId);
     this.deps.emit("transcript", { type: "cleared", agentId, ordered: this.deps.store.ordered(agentId, sessionId) });
     if (this.sessionLive.delete(c.key)) this.patch(c, {});
@@ -726,7 +940,7 @@ export class Harness {
     this.gone.delete(session.key);
     // What the run writes belongs to the conversation as it is now: not to one started fresh under it.
     const c: Conversation = { ...session, epoch: this.deps.store.ordered(agentId, session.sessionId).epoch };
-    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce, pendingInput: false, memories: [], memoryTurn: 0, pagesWritten: new Set(), firstTurn: turn, settled, tokens: 0 };
+    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce, pendingInput: false, pagesWritten: new Set(), firstTurn: turn, settled, tokens: 0, guard: new LoopGuard(), guardTurn: turn };
     this.runs.set(c.key, run);
     this.patch(c, { isRunning: true, currentActivity: { kind: "thinking" } });
     let finalText = "";
@@ -740,17 +954,21 @@ export class Harness {
       let steps = 0;
       for (; steps < maxSteps; steps++) {
         if (run.abort.signal.aborted) break;
+        // The run's first step, or the first since the user's message came in (a quiet note carries the turn on).
+        const startsTurn = steps === 0 || run.guardTurn !== run.turn;
+        // A message that came in mid-run starts a new turn: its refused calls count from zero.
+        if (run.guardTurn !== run.turn) {
+          run.guard.newTurn();
+          run.guardTurn = run.turn;
+        }
         if (limits != null && run.tokens >= limits.tokens) {
           limit = "tokens";
           this.notice(c, run.turn, "info", `Stopped after ${run.tokens.toLocaleString("en-US")} tokens, a subagent's limit.`);
           break;
         }
         run.pendingInput = false;
-        if (run.memoryTurn !== run.turn) {
-          run.memories = this.deps.store.listMemories(agentId);
-          run.memoryTurn = run.turn;
-        }
-        const resolution = this.resolveFor(agentId);
+        const fallback = run.fallback?.turn === run.turn ? run.fallback.model : null;
+        const resolution = fallback != null ? { ok: true as const, model: fallback } : this.resolveFor(agentId);
         if (!resolution.ok) {
           failed = "model-not-configured";
           failure = resolution.reason;
@@ -771,8 +989,30 @@ export class Harness {
           if (run.pendingInput && failed == null && !run.abort.signal.aborted) continue;
           break;
         }
+        // Before the step's request is built: outside its hold, so a compaction entry takes the next place in order.
+        const turnBefore = run.turn;
+        await this.compactIfNeeded(c, { signal: run.abort.signal, turn: run.turn, firstTurn: run.firstTurn }, resolution.model, { turnStart: startsTurn });
+        if (run.abort.signal.aborted) break;
+        // A prompt came in while the summary was written: the top of the loop (guard, fallback, model) runs again for it.
+        if (run.turn !== turnBefore) {
+          steps--;
+          continue;
+        }
         const step = run.nextStep++;
         const outcome = await this.modelStep(c, run, run.turn, step, resolution.model);
+        if (outcome.tooLong != null) {
+          // Compacted once already this turn: the error is the turn's.
+          if (run.compactTurn === run.turn) throw new TooLong(outcome.tooLong);
+          run.compactTurn = run.turn;
+          // The attempt that failed may have been the fallback's.
+          const failedOn = run.fallback?.turn === run.turn ? run.fallback.model : resolution.model;
+          const compacted = await this.compactIfNeeded(c, { signal: run.abort.signal, turn: run.turn, firstTurn: run.firstTurn }, failedOn, { force: true });
+          if (run.abort.signal.aborted) break;
+          if (!compacted) throw new TooLong(outcome.tooLong);
+          // Said once it is done: a compaction that wrote nothing is the turn's error instead.
+          this.notice(c, run.turn, "info", "The conversation is too long for this model. Summarising earlier messages.");
+          continue;
+        }
         if (outcome.text.trim().length > 0) finalText = outcome.text;
         if (outcome.failed != null) {
           failed = outcome.failed;
@@ -789,6 +1029,13 @@ export class Harness {
           }
           await this.executeTool(c, run, call, entry);
         }
+        // Not when the user's message came in meanwhile: that starts a new turn, which gets its answer.
+        if (run.guard.blockedCalls >= STOP_AFTER_BLOCKED && run.guardTurn === run.turn) {
+          failed = "loop-guard";
+          failure = "Stopped: the agent kept repeating a step that fails.";
+          this.notice(c, run.turn, "error", failure);
+          break;
+        }
       }
       if (steps >= maxSteps && limits != null) {
         limit = "steps";
@@ -796,10 +1043,12 @@ export class Harness {
       } else if (steps >= MAX_STEPS) this.notice(c, run.turn, "info", `Stopped after ${MAX_STEPS} steps. Send a message to continue.`);
     } catch (error) {
       if (!run.abort.signal.aborted && !(error instanceof Interrupted)) {
-        failed = error instanceof ModelError ? `model-http-${error.status}` : "run-failed";
-        failure = describeError(error);
-        this.notice(c, run.turn, "error", describeError(error));
-        this.deps.log(`run ${c.sessionId === MAIN_SESSION ? agentId : `${agentId} (${c.sessionId})`} failed: ${describeError(error)}`);
+        // Too long even after a compaction: the user is told what to do, the provider's own words go to the log.
+        const cause = error instanceof TooLong ? error.cause : error;
+        failed = cause instanceof ModelError ? `model-http-${cause.status}` : "run-failed";
+        failure = error instanceof TooLong ? error.message : describeError(cause);
+        this.notice(c, run.turn, "error", failure);
+        this.deps.log(`run ${c.sessionId === MAIN_SESSION ? agentId : `${agentId} (${c.sessionId})`} failed: ${describeError(cause)}`);
       }
     } finally {
       this.runs.delete(c.key);
@@ -853,8 +1102,67 @@ export class Harness {
     return resolveModel(config, ref, this.deps.resolveDeps);
   }
 
+  /**
+   * The model that answers when the agent's own (`primary`) can't: the agent's own choice, else the
+   * app's. None when neither names one, when it is `primary` itself, when it can't be used now, or
+   * when it is Claude Code (its own engine, which can't take over a step).
+   */
+  private resolveFallback(agentId: string, primary: ModelRef): ResolvedModel | null {
+    const config = this.deps.models();
+    if (config == null) return null;
+    const value = this.deps.store.getAgent(agentId)?.fallbackModel?.trim() || (config.fallbackModel != null ? formatModelRef(config.fallbackModel) : null);
+    if (value == null) return null;
+    const ref = parseModelRef(value, config.defaultModel);
+    if (ref.provider === "claude-code") return null;
+    const resolution = resolveModel(config, ref, this.deps.resolveDeps);
+    if (!resolution.ok || resolution.model.kind === "claude-code") return null;
+    if (resolution.model.ref.provider === primary.provider && resolution.model.ref.model === primary.model) return null;
+    return resolution.model;
+  }
+
+  /**
+   * One model step. A request that fails before the step wrote anything goes again, the same request,
+   * after a wait (the provider's retry-after when it gave one), while the failure is one a retry may
+   * fix and retries are left. Then, when a fallback model may answer and the turn hasn't fallen back
+   * yet, the same request goes to the fallback, with retries of its own, and the fallback answers the
+   * rest of the turn. Stop during a wait ends the step with nothing, so the run settles as cancelled.
+   * A request too long for the model, before the step wrote anything, ends it with `tooLong` (run()
+   * compacts and sends it again). Any other failure is thrown for run() to report. The step holds
+   * its places throughout, so its notices and reply sort before what arrives meanwhile.
+   */
   private modelStep(c: Conversation, run: Run, turn: number, step: number, model: ResolvedModel): Promise<StepOutcome> {
-    return this.holding(c, STEP_SEQS, (held) => this.streamStep(c, run, turn, step, model, held));
+    const delays = this.deps.retryDelaysMs ?? STEP_RETRY_DELAYS_MS;
+    return this.holding(c, STEP_SEQS, async (held) => {
+      const prompt = this.promptFor(c, this.requireAgent(c.agentId));
+      const { request, chars } = this.stepRequest(c, prompt);
+      let current = model;
+      for (let retries = 0; ; retries++) {
+        try {
+          return await this.streamStep(c, run, turn, step, current, request, chars, held);
+        } catch (error) {
+          if (!(error instanceof StepError)) throw error;
+          if (error.wrote) throw reportable(error.cause);
+          const failure = classifyModelError(error.cause);
+          // Neither a retry nor the fallback fixes it: run() compacts the conversation and sends the step again.
+          if (failure.compact) return { text: "", calls: [], failed: null, tooLong: error.cause };
+          if (failure.retry && retries < delays.length) {
+            this.notice(c, turn, "info", `${failure.message} Retrying (${retries + 1} of ${delays.length}).`, held);
+            if (!(await waitUnlessAborted(failure.retryAfterMs ?? delays[retries], run.abort.signal))) return { text: "", calls: [], failed: null };
+            continue;
+          }
+          // One fallback a turn: a failure on it is the turn's.
+          const fallback = failure.fallback && run.fallback?.turn !== turn ? this.resolveFallback(c.agentId, current.ref) : null;
+          if (fallback == null) throw reportable(error.cause);
+          // A quiet note that came in during the retries moved the run's turn on, and only quiet notes did:
+          // the fallback answers that turn, as it would have had the note come after it was chosen.
+          run.fallback = { turn: run.turn !== turn && run.quietFrom != null && run.quietFrom <= turn ? run.turn : turn, model: fallback };
+          current = fallback;
+          // The loop's ++ starts the fallback's own retries from 0.
+          retries = -1;
+          this.notice(c, turn, "info", `Answering with ${fallback.ref.model} for this turn. ${failure.message}`, held);
+        }
+      }
+    });
   }
 
   /** Runs `work` holding the next `count` places in the conversation's order for the entries it writes. */
@@ -867,20 +1175,36 @@ export class Harness {
     }
   }
 
-  private async streamStep(c: Conversation, run: Run, turn: number, step: number, model: ResolvedModel, held: HeldSeqs | null): Promise<StepOutcome> {
-    const row = this.requireAgent(c.agentId);
-    const items = this.buildConversation(c.agentId, c.sessionId);
+  /**
+   * Sends the step's request and writes what comes back. A failure of the request throws a StepError, unless the run was stopped.
+   * The step's request has its own abort, which Stop reaches, so the watchdog can end a silent stream without stopping the run:
+   * its timeout is a failure like any other, while Stop's abort leaves the run stopped.
+   * `chars` is the request's size in characters (requestChars), kept with the tokens the provider counted for it.
+   */
+  private async streamStep(c: Conversation, run: Run, turn: number, step: number, model: ResolvedModel, request: StepRequest, chars: number, held: HeldSeqs | null): Promise<StepOutcome> {
     let reply: MessageEntry | null = null;
     let reasoningStarted = 0;
     /** The provider's own search is running (or was the last thing it did) since the reply's text last grew. */
     let searching = false;
     const toolCalls: ToolCall[] = [];
     let finish: { reason: string; detail?: string } = { reason: "stop" };
+    /** The tokens this attempt reported, summed over its usage events; null until the first. */
+    let used: { input: number; output: number; cached: number } | null = null;
     const ensureReply = () =>
       (reply ??= this.create<MessageEntry>(c, turn, step, { kind: "message", role: "assistant", content: "", isStreaming: true, modelRef: formatModelRef(model.ref) }, held));
 
+    const base = watchdogFor(model);
+    const limits: WatchdogLimits = { firstEventMs: this.deps.watchdog?.firstEventMs ?? base.firstEventMs, idleMs: this.deps.watchdog?.idleMs ?? base.idleMs };
+    const stepAbort = new AbortController();
+    const followStop = () => stepAbort.abort(run.abort.signal.reason);
+    if (run.abort.signal.aborted) followStop();
+    else run.abort.signal.addEventListener("abort", followStop, { once: true });
+
     try {
-      for await (const event of streamModel(model, { system: this.systemPrompt(row, run.memories, c.sessionId), items, tools: this.toolSpecs(row, c.sessionId), signal: run.abort.signal })) {
+      const events = watched((this.deps.streamModel ?? streamModel)(model, { ...request, signal: stepAbort.signal }), limits, () => stepAbort.abort(), PROVIDER_LABELS[model.ref.provider]);
+      for await (const event of events) {
+        // Only the watchdog needs it: it creates no reply, renders and writes nothing, and isn't "wrote".
+        if (event.type === "progress") continue;
         if (event.type === "reasoning") {
           const entry = ensureReply();
           if (reasoningStarted === 0) reasoningStarted = Date.now();
@@ -897,6 +1221,8 @@ export class Harness {
           this.stream(c, entry);
         } else if (event.type === "search") {
           // The search runs inside the provider's response: "Searching the web", with the query once it's known.
+          // It writes nothing, so it doesn't count as written: a step that fails after it is retried,
+          // and the retry may run the provider's search (and bill it) again.
           searching = true;
           this.patch(c, { isComposingMessage: false, currentActivity: { kind: "searching", tool: event.source === "x" ? "x_search" : "web_search", ...(event.query != null ? { detail: event.query } : {}) } });
         } else if (event.type === "sources") {
@@ -911,11 +1237,23 @@ export class Harness {
           ensureReply().replay = event.state;
         } else if (event.type === "usage") {
           run.tokens += event.inputTokens + event.outputTokens;
+          used ??= { input: 0, output: 0, cached: 0 };
+          used.input += event.inputTokens;
+          used.output += event.outputTokens;
+          used.cached += event.cachedTokens;
         } else if (event.type === "done") {
           finish = { reason: event.finishReason, detail: event.detail };
         }
       }
+    } catch (error) {
+      if (run.abort.signal.aborted) throw error;
+      throw new StepError(error, (reply as MessageEntry | null) != null || toolCalls.length > 0);
     } finally {
+      run.abort.signal.removeEventListener("abort", followStop);
+      // Written once the stream has ended, however it ended: the provider counted the tokens either way.
+      // Calls cut off at the output limit are not run ("Not run" below), so they aren't counted as calls.
+      if (used != null) this.recordUsage(c, turn, model, used, finish.reason === "length" ? [] : toolCalls);
+      if (used != null && used.input > 0) this.recordInputSize(c, model, used.input, chars);
       const entry = reply as MessageEntry | null;
       if (entry != null) {
         if (reasoningStarted > 0 && entry.reasoningMs == null) entry.reasoningMs = Date.now() - reasoningStarted;
@@ -947,6 +1285,277 @@ export class Harness {
     return { text, calls, failed: null };
   }
 
+  /**
+   * Writes one attempt's row to the usage log: its tokens, the model that ran it and the names of
+   * the tool calls it made. A row that can't be written is logged; the turn goes on.
+   */
+  private recordUsage(c: Conversation, turn: number, model: ResolvedModel, used: { input: number; output: number; cached: number }, toolCalls: ToolCall[]): void {
+    this.writeUsage(c, this.usageKind(c, turn), model.ref, used, toolCalls.map((call) => call.function.name));
+  }
+
+  /** Writes a row to the usage log, when there is one; a row that can't be written is logged and the turn goes on. */
+  private writeUsage(c: Conversation, kind: UsageKind, ref: ModelRef, used: { input: number; output: number; cached: number }, tools: string[]): void {
+    const log = this.deps.usage;
+    if (log == null) return;
+    try {
+      log.append({ at: Date.now(), agentId: c.agentId, sessionId: c.sessionId, kind, provider: ref.provider, model: ref.model, ...used, tools });
+    } catch (error) {
+      this.deps.log(`usage row for ${c.agentId} not written: ${describeError(error)}`);
+    }
+  }
+
+  /**
+   * Keeps the attempt's request size as the session's last: the tokens the provider counted (cached
+   * part included) and the characters the harness measured. Not for a session deleted or started fresh
+   * meanwhile; a size that can't be written is logged and the turn goes on. The main session's also goes
+   * on the agent's row as `contextUse` (the composer's meter), with the window of the model that counted it,
+   * and only when it changed, so a conversation that sends nothing sends no row.
+   */
+  private recordInputSize(c: Conversation, model: ResolvedModel, tokens: number, chars: number): void {
+    try {
+      // Inside: reading the session (a store that fails) is the size's to log, not the turn's to fail on.
+      if (!this.current(c)) return;
+      this.deps.store.patchSessionState(c.agentId, c.sessionId, { lastInput: { tokens, chars, model: formatModelRef(model.ref) } });
+    } catch (error) {
+      this.deps.log(`request size for ${c.agentId} not written: ${describeError(error)}`);
+      return;
+    }
+    if (c.sessionId !== MAIN_SESSION) return;
+    const use = { tokens, window: contextWindow(model.ref, this.deps.models()?.contextWindows) };
+    const shown = this.deps.store.getAgent(c.agentId)?.contextUse;
+    if (shown?.tokens !== use.tokens || shown.window !== use.window) this.patchAgent(c.agentId, { contextUse: use });
+  }
+
+  /** What the turn's model steps are for: a subagent's work, an automation's run (its message says so), else the chat. */
+  private usageKind(c: Conversation, turn: number): UsageKind {
+    if (subagentOf(c.sessionId) != null) return "subagent";
+    const message = this.deps.store.entries(c.agentId, c.sessionId).findLast((entry): entry is MessageEntry => entry.kind === "message" && entry.role === "user" && entry.turn === turn);
+    return message?.source === "automation" ? "automation" : "chat";
+  }
+
+  // ---- compaction ----------------------------------------------------------------------
+
+  /**
+   * Compacts the session's conversation for `model` when the request its next step would send is
+   * over the threshold (planCompaction), or whatever its size with `force` (the provider said it is
+   * too long): writes one compaction entry after everything in the transcript, which the conversation
+   * is then read through, and drops the prompt snapshot so the next step takes a new one. Old long
+   * tool results become stubs, and when that is not enough, what comes before the kept tail is
+   * summarised by the helper model (or, while it fails, without it). With `turnStart`, a summary
+   * written without the helper is first written again by it when it may be asked again. True when it
+   * wrote an entry. Stop, or the session started fresh meanwhile, writes nothing. With `manual` (the
+   * user asked, compactNow), whatever its size, keeping only from its newest user message on when the
+   * whole conversation would fit in the tail.
+   */
+  private async compactIfNeeded(c: Conversation, at: CompactAt, model: ResolvedModel, options: { force?: boolean; turnStart?: boolean; manual?: boolean } = {}): Promise<boolean> {
+    if (!this.current(c)) return false;
+    const window = contextWindow(model.ref, this.deps.models()?.contextWindows);
+    const repaired = options.turnStart === true ? await this.repairSummary(c, at, model, window) : false;
+    if (at.signal.aborted || !this.current(c)) return repaired;
+
+    const entries = this.deps.store.entries(c.agentId, c.sessionId);
+    const { sized, overhead, tokens, k } = this.sizeRequest(c, model, this.promptFor(c, this.requireAgent(c.agentId)));
+    const plan = planCompaction(sized, overhead, window, { force: options.force === true, manual: options.manual === true, previousStubBeforeSeq: k?.stubBeforeSeq });
+    // A tail that alone is still over the threshold would be compacted again on every step: the provider's
+    // too-long error, if it comes, compacts with force. The user asking compacts whatever it leaves.
+    if (plan == null || (options.force !== true && options.manual !== true && plan.tokensAfter >= compactAt(window))) return repaired;
+
+    let fields: Pick<CompactionEntry, "keptFromSeq" | "summary" | "model">;
+    // A stub-only plan's size already holds the summary it carries (on the first item it keeps); a new summary's is added.
+    let tokensAfter = plan.tokensAfter;
+    if (plan.keptFromSeq == null) {
+      // Stubs only: what an earlier compaction summarised stays summarised.
+      fields = { keptFromSeq: k?.keptFromSeq ?? null, summary: k?.summary ?? null, model: k?.model ?? null };
+    } else {
+      const keptFromSeq = plan.keptFromSeq;
+      const dropped = readItems(entries, k).filter((item) => item.seq < keptFromSeq);
+      const written = await this.summarise(c, at, model, window, dropped, k?.summary ?? null, { retry: true });
+      if (written == null || at.signal.aborted || !this.current(c)) return repaired;
+      const summary = this.withCurrentRequest(c, at, keptFromSeq, written.text);
+      fields = { keptFromSeq, summary, model: written.model };
+      tokensAfter += tokens(summaryBlock(summary).length);
+    }
+    this.writeCompaction(c, at.turn, window, { ...fields, stubBeforeSeq: plan.stubBeforeSeq, tokensBefore: plan.tokensBefore, tokensAfter });
+    return true;
+  }
+
+  /**
+   * The request the session's next step would send to `model`, sized as compaction sizes it: each item as
+   * sent through the latest compaction (`k`) in tokens, with what stubbing the rest of its long results
+   * would save, and the system prompt and tools (`overhead`). Tokens are estimated from the last request's
+   * real count only when it went to `model`, else at four characters a token.
+   */
+  private sizeRequest(c: Conversation, model: ResolvedModel, prompt: { system: string; tools: ToolSpec[] }): { sized: SizedItem[]; overhead: number; total: number; tokens: (chars: number) => number; k: CompactionEntry | null } {
+    const lastInput = this.deps.store.sessionState(c.agentId, c.sessionId).lastInput;
+    const ref = formatModelRef(model.ref);
+    const tokens = (chars: number) => estimateTokens(chars, lastInput, ref);
+    const { items, k } = this.sentItems(c.agentId, c.sessionId);
+    const sized = items.map((item) => {
+      const chars = itemChars(item, k);
+      return { seq: item.seq, kind: item.kind, tokens: tokens(chars), stubSaves: tokens(Math.max(0, chars - itemChars(item, STUB_EVERY_RESULT))) };
+    });
+    const overhead = tokens(prompt.system.length + JSON.stringify(prompt.tools).length);
+    return { sized, overhead, total: sized.reduce((n, item) => n + item.tokens, overhead), tokens, k };
+  }
+
+  /**
+   * Shows the main conversation's size on the agent's row (`contextUse`, the composer's meter) for the
+   * model now in force, after its model or its window changed: estimated as compaction sizes the next
+   * request (a count from another model isn't used), and patched only when it changed. Nothing for a
+   * conversation that has sent nothing yet, or a bot on Claude Code, which keeps its own context.
+   */
+  refreshContextUse(agentId: string): void {
+    const store = this.deps.store;
+    const row = store.getAgent(agentId);
+    if (row == null || row.isGroup || row.contextUse == null) return;
+    const resolution = this.resolveFor(agentId);
+    if (!resolution.ok || resolution.model.kind === "claude-code") return;
+    const c = conversation(agentId);
+    // The snapshot the next step will send, when there is one; else the prompt as it would be taken now (nothing is kept).
+    const snapshot = store.promptSnapshot(agentId, MAIN_SESSION);
+    const prompt =
+      snapshot ??
+      (() => {
+        const check = this.promptCheck(c, row);
+        return { system: joinPrompt(check.head, this.learnedPrompt(row, this.invocableSkills(agentId), store.listMemories(agentId))), tools: check.tools };
+      })();
+    const use = { tokens: this.sizeRequest(c, resolution.model, prompt).total, window: contextWindow(resolution.model.ref, this.deps.models()?.contextWindows) };
+    if (row.contextUse.tokens !== use.tokens || row.contextUse.window !== use.window) this.patchAgent(agentId, { contextUse: use });
+  }
+
+  /**
+   * At the start of a turn, when the latest compaction's summary was written without the helper and the
+   * helper may be asked again: asks it to summarise what that summary covers, from the last summary it
+   * wrote, and on success writes an entry with the same cut and its summary. True when it wrote one.
+   * A task thread's inherited compaction is never written again in the thread, which holds only the
+   * chat's kept tail, not what the summary covers: the thread's own summaries build on it as it is.
+   */
+  private async repairSummary(c: Conversation, at: CompactAt, model: ResolvedModel, window: number): Promise<boolean> {
+    const store = this.deps.store;
+    const backoff = store.sessionState(c.agentId, c.sessionId).compaction;
+    if (backoff != null && this.now() < backoff.retryAt) return false;
+    const entries = store.entries(c.agentId, c.sessionId);
+    const k = latestCompaction(entries);
+    if (k == null || k.inherited === true || k.keptFromSeq == null || k.summary == null || k.model != null || k.turn >= at.turn) return false;
+    const keptFromSeq = k.keptFromSeq;
+    // The newest earlier summary the helper wrote, or the one a thread inherited (carried by later entries
+    // too): the fallback covers what came after it.
+    const base = entries.findLast((entry): entry is CompactionEntry => entry.kind === "compaction" && entry.seq < k.seq && (entry.model != null || entry.inherited === true) && entry.keptFromSeq != null);
+    const from = base?.keptFromSeq ?? Number.NEGATIVE_INFINITY;
+    const dropped = conversationItems(entries).filter((item) => item.seq >= from && item.seq < keptFromSeq);
+    // Nothing since the base: `k` carries its summary forward (a thread's stub-only compaction after an inherited fallback).
+    if (dropped.length === 0) return false;
+    // Not retried: the fallback the conversation already reads covers a helper that fails again.
+    const written = await this.summarise(c, at, model, window, dropped, base?.summary ?? null, { retry: false });
+    if (written?.model == null || at.signal.aborted || !this.current(c)) return false;
+    // The size it leaves is the fallback's, with the helper's summary in place of the fallback's. Never with
+    // the current request: the cut was made in an earlier turn, and this turn's request is after it.
+    const lastInput = store.sessionState(c.agentId, c.sessionId).lastInput;
+    const tokens = (chars: number) => estimateTokens(chars, lastInput, formatModelRef(model.ref));
+    const tokensAfter = Math.max(0, k.tokensAfter - tokens(summaryBlock(k.summary).length) + tokens(summaryBlock(written.text).length));
+    this.writeCompaction(c, at.turn, window, { stubBeforeSeq: k.stubBeforeSeq, keptFromSeq, summary: written.text, model: written.model, tokensBefore: k.tokensBefore, tokensAfter });
+    return true;
+  }
+
+  /**
+   * The summary of `dropped` after `previous`: the helper's, with `model` the formatted ref of the model
+   * that wrote it; or the fallback (model null) while the helper is backed off, or when it fails, is cut
+   * for length or answers nothing, which backs it off for 1, then 5, then 15 minutes. Null when stopped.
+   */
+  private async summarise(
+    c: Conversation,
+    at: { signal: AbortSignal },
+    model: ResolvedModel,
+    window: number,
+    dropped: Array<UserItem | StepItem>,
+    previous: string | null,
+    options: { retry: boolean },
+  ): Promise<{ text: string; model: string | null } | null> {
+    const backoff = this.deps.store.sessionState(c.agentId, c.sessionId).compaction;
+    const fallback = { text: fallbackSummary(dropped, previous), model: null };
+    if (backoff != null && this.now() < backoff.retryAt) return fallback;
+    const config = this.deps.models();
+    // What the helper reads is at most 60% of its own window.
+    const helperWindow = contextWindow(helperRef(config, model.ref) ?? model.ref, config?.contextWindows);
+    const maxChars = summaryMaxChars(window);
+    const user = summaryUser(previous, renderForSummary(dropped, Math.floor(helperWindow * 0.6) * 4), maxChars);
+    // One retry, after 2 s, for a summary the turn waits on; none for a repair, which the fallback already covers.
+    const retryDelaysMs = options.retry ? (this.deps.retryDelaysMs ?? SUMMARY_RETRY_DELAYS_MS).slice(0, 1) : [];
+    this.patch(c, { currentActivity: { kind: "thinking", detail: SUMMARISING } });
+    this.summarising.add(c.key);
+    try {
+      const result = await callHelper(
+        { models: () => this.deps.models(), resolveDeps: this.deps.resolveDeps, retryDelaysMs, ...(this.deps.watchdog != null ? { watchdog: this.deps.watchdog } : {}) },
+        model.ref,
+        {
+          system: SUMMARY_SYSTEM,
+          user,
+          signal: at.signal,
+          maxOutputChars: maxChars,
+          maxOutputTokens: summaryMaxOutputTokens(window),
+          // Every attempt's tokens, in a row of their own. Not added to run.tokens: a subagent's budget is its own steps'.
+          onUsage: (used, ref) => this.writeUsage(c, "compaction", ref, used, []),
+        },
+      );
+      const text = result.text.trim();
+      if (result.truncated) throw new Error("the summary was cut off at its length limit");
+      if (text.length === 0) throw new Error("the summary came back empty");
+      if (backoff != null) this.saveBackoff(c, undefined);
+      return { text, model: formatModelRef(result.model) };
+    } catch (error) {
+      if (at.signal.aborted) return null;
+      const failures = (backoff?.failures ?? 0) + 1;
+      this.deps.log(`summary for ${c.agentId} written without the helper: ${describeError(error)}`);
+      this.saveBackoff(c, { failures, retryAt: this.now() + HELPER_BACKOFF_MS[Math.min(failures, HELPER_BACKOFF_MS.length) - 1] });
+      return fallback;
+    } finally {
+      this.summarising.delete(c.key);
+      this.patch(c, { currentActivity: { kind: "thinking" } });
+    }
+  }
+
+  /**
+   * `summary`, and when the cut falls inside the run's current request (the newest message from the user
+   * up to `at.turn`, before `keptFromSeq`), that request word for word, so the model still has it. Only
+   * for a request the run answers (its turn is at or after the run's first, `at.firstTurn`): a run a quiet
+   * note started, and a compaction outside a turn (compactNow), answer no request of the user's.
+   */
+  private withCurrentRequest(c: Conversation, at: CompactAt, keptFromSeq: number, summary: string): string {
+    if (at.firstTurn == null) return summary;
+    const request = this.deps.store
+      .entries(c.agentId, c.sessionId)
+      .findLast((entry): entry is MessageEntry => entry.kind === "message" && entry.role === "user" && entry.suppressed == null && entry.turn <= at.turn);
+    if (request == null || request.seq >= keptFromSeq || request.turn < at.firstTurn) return summary;
+    return `${summary}\n\n${CURRENT_REQUEST_HEADING}\n${request.content.slice(0, CURRENT_REQUEST_CHARS)}`;
+  }
+
+  /**
+   * Appends a compaction entry and drops the prompt snapshot, so the next step takes a new one. The main
+   * session's size it leaves (`tokensAfter`, for a model with `window` tokens) goes on the agent's row as
+   * `contextUse`, when that changed, so the meter shows it before the next request is counted.
+   */
+  private writeCompaction(c: Conversation, turn: number, window: number, fields: Omit<NewEntry<CompactionEntry>, "kind">): void {
+    this.commit(c, this.create<CompactionEntry>(c, turn, 0, { kind: "compaction", ...fields }));
+    this.resetPrompt(c.agentId, c.sessionId, "compaction");
+    if (c.sessionId !== MAIN_SESSION) return;
+    const shown = this.deps.store.getAgent(c.agentId)?.contextUse;
+    if (shown?.tokens !== fields.tokensAfter || shown.window !== window) this.patchAgent(c.agentId, { contextUse: { tokens: fields.tokensAfter, window } });
+  }
+
+  /** Keeps (or with undefined, clears) the session's backoff for the helper; one that can't be saved is logged. */
+  private saveBackoff(c: Conversation, backoff: { failures: number; retryAt: number } | undefined): void {
+    if (!this.current(c)) return;
+    try {
+      this.deps.store.patchSessionState(c.agentId, c.sessionId, { compaction: backoff });
+    } catch (error) {
+      this.deps.log(`summary backoff for ${c.agentId} not written: ${describeError(error)}`);
+    }
+  }
+
+  private now(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
   // ---- tools --------------------------------------------------------------------------
 
   private usesCloud(row: AgentSummary): boolean {
@@ -958,7 +1567,7 @@ export class Harness {
     return this.deps.store.listSkills(agentId).filter((skill) => skill.disableModelInvocation !== true);
   }
 
-  /** Box tools for this agent: load_skill only while it has skills to load. */
+  /** Box tools for Claude Code's bridge: load_skill only while the agent has skills to load (the harness always offers it). */
   private boxTools(agentId: string): Array<(typeof BOX_TOOLS)[string]> {
     const canLoadSkills = this.invocableSkills(agentId).length > 0;
     return Object.entries(BOX_TOOLS)
@@ -969,12 +1578,13 @@ export class Harness {
   /**
    * The tools the session's model is offered. A subagent gets fewer: none that ask the user,
    * change memory or automations, write documents or start subagents (CHILD_REFUSED); an explore
-   * one only those that change nothing.
+   * one only those that change nothing. load_skill is offered with or without skills: a
+   * conversation's tool list is frozen (promptFor), and a skill saved later must be loadable.
    */
   toolSpecs(row: AgentSummary, sessionId: string = MAIN_SESSION): ToolSpec[] {
     const child = sessionId !== MAIN_SESSION ? this.subagents.typeOf(row.id, sessionId) : null;
     const offered = (name: string, readOnly: boolean) => child == null || (CHILD_REFUSED[name] == null && (child === "general" || readOnly));
-    const specs: ToolSpec[] = this.boxTools(row.id)
+    const specs: ToolSpec[] = Object.values(BOX_TOOLS)
       .filter((tool) => offered(tool.spec.function.name, READ_ONLY_BOX_TOOLS.has(tool.spec.function.name)))
       .map((tool) => tool.spec);
     if (this.usesCloud(row)) specs.push(...cloudToolSpecs(this.deps.cloudConfig()?.kind ?? "headless").filter((spec) => offered(spec.function.name, CLOUD_TOOLS[spec.function.name]?.readOnly === true)));
@@ -996,6 +1606,20 @@ export class Harness {
     const known = BOX_TOOLS[name] != null || CLOUD_TOOLS[name] != null || this.deps.localTools().some((tool) => tool.name === name) || this.deps.mcp.readyTools().some((tool) => sanitizeToolName(tool.qualifiedName) === name);
     if (row == null || !known || this.toolSpecs(row, c.sessionId).some((spec) => spec.function.name === name)) return null;
     return child === "explore" ? `An explore subagent is read-only: it can't use ${name}. Report what would need changing in your final reply.` : `${name} isn't one of a subagent's tools.`;
+  }
+
+  /**
+   * Whether a call to this tool may change something, which may be what a failing call was waiting
+   * for (the loop guard). Its todo list and a question to the user change nothing a call could need.
+   */
+  private isMutating(row: AgentSummary, name: string): boolean {
+    if (BOX_TOOLS[name] != null) return !READ_ONLY_BOX_TOOLS.has(name) && !GUARD_UNCHANGING_BOX_TOOLS.has(name);
+    const cloudTool = CLOUD_TOOLS[name];
+    if (cloudTool != null && row.computer === "cloud") return cloudTool.mutating;
+    const mcpTool = this.deps.mcp.readyTools().find((tool) => sanitizeToolName(tool.qualifiedName) === name);
+    if (mcpTool != null) return mcpTool.tool.readOnly !== true;
+    const localTool = this.deps.localTools().find((tool) => tool.name === name);
+    return localTool != null && localTool.readOnly !== true;
   }
 
   private recordToolCall(c: Conversation, turn: number, step: number, call: ToolCall, engine?: "claude-code", held?: HeldSeqs | null): ToolCallEntry {
@@ -1032,7 +1656,17 @@ export class Harness {
     const name = call.function.name;
     const turn = entry.turn;
     const step = entry.step;
-    const finish = (status: "done" | "failed", output: string, error: string | null = null) => this.finishTool(c, entry, status, output, error);
+    const args = entry.detail?.args ?? {};
+    // Once past the checks below, every outcome goes to the loop guard, and a repeat failure carries its warning.
+    let guarded = false;
+    const finish = (status: "done" | "failed", output: string, error: string | null = null) => {
+      if (guarded) {
+        const row = this.deps.store.getAgent(agentId);
+        const warning = run.guard.record(name, args, { ok: status === "done", error, mutating: row == null || this.isMutating(row, name) });
+        if (warning != null) error = `${error ?? ""}${warning}`;
+      }
+      this.finishTool(c, entry, status, output, error);
+    };
     // Its session or agent was deleted or started fresh under the run (a Claude Code call that came in late): it writes nothing.
     if (!this.current(c)) return finish("failed", "", "Interrupted.");
     this.patch(c, { currentActivity: { kind: "tool", tool: name, detail: entry.summary, callId: call.id } });
@@ -1040,11 +1674,18 @@ export class Harness {
     // A subagent calling a tool it isn't offered.
     const refused = this.childRefusal(c, name);
     if (refused != null) return finish("failed", "", refused);
-    const args = entry.detail?.args ?? {};
+    // Claude Code runs its own loop: its calls to the app's tools aren't guarded.
+    if (entry.engine !== "claude-code") {
+      if (run.guard.blocked(name, args)) return finish("failed", "", BLOCKED_MESSAGE);
+      guarded = true;
+    }
     const signal = run.abort.signal;
     try {
       const boxTool = BOX_TOOLS[name];
       if (boxTool != null) {
+        // The bot's own memory change is in the transcript as this call: the model is told of it already.
+        const before = this.learnedNow(agentId);
+        let memoryChanged = false;
         const result = await boxTool.run(args as Record<string, any>, {
           agentId,
           sessionId: c.sessionId,
@@ -1055,12 +1696,18 @@ export class Harness {
             this.recordAutomationEvent(automation, action);
             this.deps.emit("automations", { agentId, automations: this.deps.store.listAutomations(agentId) });
           },
-          memoriesChanged: () => this.deps.emit("memories", { agentId, memories: this.deps.store.listMemories(agentId) }),
+          memoriesChanged: () => {
+            memoryChanged = true;
+            this.deps.emit("memories", { agentId, memories: this.deps.store.listMemories(agentId) });
+          },
           askUser: (prompt, options, allowCustom) => this.askUser(c, run, turn, step, prompt, options, allowCustom),
           showVisualization: (visual) => this.commit(c, this.create<SendMessageEntry>(c, turn, step, { kind: "send-message", message: visual })),
           pageChanged: (record, source, change) => this.pageChanged(agentId, record, source, change, "agent", { turn, step, ...(c.sessionId !== MAIN_SESSION ? { sessionId: c.sessionId } : {}), ...(c.epoch != null ? { epoch: c.epoch } : {}) }),
           runSubagent: (spec) => this.subagents.run({ agentId, sessionId: c.sessionId, turn, step, callId: call.id }, spec, signal),
         });
+        // Only a tool that changed memory moves what was told: a change made outside while a tool
+        // waits (ask_user, task) is still the next message's to note.
+        if (memoryChanged) this.toldOfOwnChange(c, before, this.learnedNow(agentId));
         return finish(result.isError ? "failed" : "done", result.output, result.isError ? result.output.slice(0, 500) : null);
       }
 
@@ -1255,14 +1902,16 @@ export class Harness {
     }
   }
 
-  private settleWidget(c: Conversation, entryId: string, patch: Partial<SendMessageEntry>, answer: string): void {
+  /** Settles the question card's waiter; false when there is none. Only a waiter of kind "widget": a permission request is answered by resolvePermission alone. */
+  private settleWidget(c: Conversation, entryId: string, patch: Partial<SendMessageEntry>, answer: string): boolean {
     const key = this.waiterKey(c, entryId);
     const waiter = this.waiters.get(key);
-    if (waiter == null) return;
+    if (waiter == null || waiter.kind !== "widget") return false;
     this.waiters.delete(key);
     const card = this.deps.store.entries(c.agentId, c.sessionId).find((entry): entry is SendMessageEntry => entry.id === entryId && entry.kind === "send-message");
     if (card != null) this.commit(c, { ...card, ...patch });
     waiter.resolve(answer);
+    return true;
   }
 
   /** Waiters are keyed within their session: entry ids repeat across sessions (and agents). */
@@ -1361,14 +2010,43 @@ export class Harness {
 
   // ---- transcript -> model conversation ----------------------------------------------------
 
-  buildConversation(agentId: string, sessionId: string = MAIN_SESSION): ConvItem[] {
-    const items = conversationItems(this.deps.store.entries(agentId, sessionId));
+  /** The conversation a step of the session sends now; `budgetChars` in place of the budget for the agent's model. */
+  buildConversation(agentId: string, sessionId: string = MAIN_SESSION, options: { budgetChars?: number } = {}): ConvItem[] {
+    const { items, k } = this.sentItems(agentId, sessionId, options.budgetChars);
+    return this.toConversation(items, k);
+  }
+
+  /** A step's request and its size in characters, both from the same items. */
+  private stepRequest(c: Conversation, prompt: { system: string; tools: ToolSpec[] }): { request: StepRequest; chars: number } {
+    const { items, k } = this.sentItems(c.agentId, c.sessionId);
+    return { request: { system: prompt.system, items: this.toConversation(items, k), tools: prompt.tools }, chars: requestChars(prompt.system, prompt.tools, items, k) };
+  }
+
+  /**
+   * The items a request sends, and the latest compaction `k` they are read through: what the model
+   * reads after it (readItems), the newest of those that fit the budget for the agent's model, and
+   * then its summary on the first. The one selection both a request and its measured size come from.
+   */
+  private sentItems(agentId: string, sessionId: string, budgetChars?: number): { items: Array<UserItem | StepItem>; k: CompactionEntry | null } {
+    const entries = this.deps.store.entries(agentId, sessionId);
+    const k = latestCompaction(entries);
+    const read = readItems(entries, k);
+    // The budget guard does not reserve room for the summary: withSummary adds it to the first item it
+    // keeps, after the guard has chosen them (a summary is at most 5% of the window, the guard's margin 10%).
+    return { items: withSummary(read.slice(budgetStart(read, budgetChars ?? this.agentBudget(agentId), k)), k), k };
+  }
+
+  /** The items as the model conversation sends them, through `k`. */
+  private toConversation(items: Array<UserItem | StepItem>, k: CompactionEntry | null): ConvItem[] {
     const conversation: ConvItem[] = [];
-    for (const item of items.slice(budgetStart(items))) {
+    for (const item of items) {
+      // A summary is quoted earlier conversation, the first text the model reads: never system text.
+      const summary: UserPart[] = item.summary != null ? [{ type: "text", text: item.summary }] : [];
       if (item.kind === "user") {
-        conversation.push({ kind: "user", parts: this.userParts(item.message, item.attachments) });
+        conversation.push({ kind: "user", parts: [...summary, ...this.userParts(item.message, item.attachments)] });
         continue;
       }
+      if (summary.length > 0) conversation.push({ kind: "user", parts: summary });
       // Claude Code ran these itself; other models see what happened as text.
       if (item.calls.some((call) => call.engine === "claude-code")) {
         const lines = [...item.texts, ...item.calls.map((call) => `[Used ${call.name}: ${call.summary ?? ""}${call.status === "failed" ? " (failed)" : ""}]`)];
@@ -1385,7 +2063,13 @@ export class Harness {
         conversation.push({
           kind: "tool-results",
           results: item.calls.map(
-            (call): ToolResultItem => ({ callId: call.detail?.callId ?? call.id, name: call.name, output: toolResultText(call), isError: call.status !== "done", image: call.detail?.image != null ? readImage(call.detail.image) : null }),
+            (call): ToolResultItem => ({
+              callId: call.detail?.callId ?? call.id,
+              name: call.name,
+              output: toolResultText(call, k),
+              isError: call.status !== "done",
+              image: call.detail?.image != null && !stubbed(call, k) ? readImage(call.detail.image) : null,
+            }),
           ),
         });
       }
@@ -1394,9 +2078,9 @@ export class Harness {
   }
 
   private userParts(message: MessageEntry, attachments: UserAttachmentEntry[]): UserPart[] {
-    const header = `[Sent ${formatTime(message.timestampMs)}]${message.voiceMemo != null ? `\n${voiceMemoNote(message.voiceMemo)}` : ""}`;
+    const header = [`[Sent ${formatTime(message.timestampMs)}]`, ...sentViaLine(message), ...(message.voiceMemo != null ? [voiceMemoNote(message.voiceMemo)] : [])].join("\n");
     const text = message.content.length > 0 ? message.content : attachments.length > 0 ? "(see attachments)" : "";
-    const parts: UserPart[] = [{ type: "text", text: `${header}\n${pageEditsNote(message.pageEdits ?? [])}${replyContext(message)}${text}` }];
+    const parts: UserPart[] = [{ type: "text", text: `${header}\n${contextNotesText(message.contextNotes)}${pageEditsNote(message.pageEdits ?? [])}${replyContext(message)}${text}` }];
     if (message.skill != null) parts.push({ type: "text", text: invokedSkillText(message.skill, message.source === "automation") });
     for (const attachment of attachments) {
       const name = attachment.file_name ?? attachment.file_path;
@@ -1430,10 +2114,15 @@ export class Harness {
   }
 
   /**
-   * Stable for the life of a conversation: per-message times ride on the user messages instead.
-   * Runs pass the memories they read when the turn started, and the session they run in.
+   * The system prompt as it would be taken now. Per-message times ride on the user messages
+   * instead, and runs send the snapshot their conversation took (promptFor), not this.
    */
   systemPrompt(row: AgentSummary, memories: AgentMemory[] = this.deps.store.listMemories(row.id), sessionId: string = MAIN_SESSION): string {
+    return joinPrompt(this.basePrompt(row, sessionId), this.learnedPrompt(row, this.invocableSkills(row.id), memories));
+  }
+
+  /** The system prompt but for what the agent learns as it goes (its skills and memory): who it is, where it runs, how to work, its session, apps and the user's instructions. */
+  basePrompt(row: AgentSummary, sessionId: string = MAIN_SESSION): string {
     const cloudKind = this.deps.cloudConfig()?.kind ?? "headless";
     const machine = this.deps.localMachine?.() ?? null;
     const platform = machine?.platform ?? process.platform;
@@ -1482,19 +2171,167 @@ export class Harness {
     // A session other than the main one may have a section of its own (a group chat's room, a subagent's).
     const section = sessionId !== MAIN_SESSION ? (this.hooks(sessionId)?.instructions?.(row.id, sessionId) ?? null) : null;
     if (section != null && section.length > 0) lines.push("", ...section);
-    const skills = this.invocableSkills(row.id);
-    if (skills.length > 0) {
-      lines.push("", "## Skills", "The user saved these skills: instructions for particular kinds of tasks. When a request matches one, call load_skill with its name, then follow the instructions it returns.");
-      for (const skill of skills) lines.push(`- ${skill.name}: ${skill.description.replace(/\s+/g, " ")}`);
-    }
     const apps = this.deps.mcp.appInstructions();
     if (apps.length > 0) {
       lines.push("", "## Apps", "The user gave instructions for these connected apps. Follow them whenever you use that app's tools.");
       for (const app of apps) lines.push("", `### ${app.serverName} (tools named ${sanitizeToolName(`mcp__${app.serverId}__`)}…)`, app.instructions);
     }
-    lines.push("", "## Memory", ...memoryInstructions(memories, { review: row.memoryReview === true }));
     if (row.instructions.trim().length > 0) lines.push("", "## Instructions from the user", row.instructions.trim());
-    return lines.filter((line, index, all) => !(line === "" && all[index - 1] === "")).join("\n");
+    return collapseBlankLines(lines);
+  }
+
+  /** The part of the system prompt the agent learns as it goes: its skills (when it has any), then its memory. */
+  learnedPrompt(row: AgentSummary, skills: Skill[], memories: AgentMemory[]): string {
+    const lines: string[] = [];
+    if (skills.length > 0) {
+      lines.push("## Skills", "The user saved these skills: instructions for particular kinds of tasks. When a request matches one, call load_skill with its name, then follow the instructions it returns.");
+      for (const skill of skills) lines.push(`- ${skill.name}: ${skill.description.replace(/\s+/g, " ")}`);
+      lines.push("");
+    }
+    lines.push(
+      "## Memory",
+      "This list was taken when the conversation started. Later changes appear as notes in the messages.",
+      ...memoryInstructions(memories, { review: row.memoryReview === true }),
+    );
+    return collapseBlankLines(lines);
+  }
+
+  /**
+   * The system prompt and tool list the session's model is sent: the snapshot its conversation took,
+   * until the conversation, its settings or its tool list changes, or resetPrompt drops it. What
+   * the agent learns meanwhile (memories, skills) takes a new one only once the request no longer
+   * holds the conversation's start (promptCheck). The settings are all of the prompt but memories
+   * and skills: the base part, and the learned part's frame (its memory instructions, which say
+   * whether the user reviews the memory).
+   */
+  private promptFor(c: Conversation, row: AgentSummary): PromptSnapshot {
+    const store = this.deps.store;
+    const { head, base, tools, key, epoch, current, changed } = this.promptCheck(c, row);
+    if (changed == null) return current;
+    const memories = store.listMemories(c.agentId);
+    const skills = this.invocableSkills(c.agentId);
+    const learned = learnedState(memories, skills);
+    const snapshot: PromptSnapshot = {
+      epoch,
+      base,
+      toolsKey: key,
+      // Joined as systemPrompt joins them: a new conversation is sent what it was sent before snapshots.
+      system: joinPrompt(head, this.learnedPrompt(row, skills, memories)),
+      tools,
+      learned,
+      rendered: learned,
+      takenAt: Date.now(),
+      reason: (current == null ? this.promptResets.get(c.key) : undefined) ?? changed,
+    };
+    // A run whose session was deleted or started fresh under it keeps nothing.
+    if (this.current(c)) {
+      store.setPromptSnapshot(c.agentId, c.sessionId, snapshot);
+      this.promptResets.delete(c.key);
+    }
+    return snapshot;
+  }
+
+  /**
+   * How many characters of the conversation a request to `model` holds: 90% of its context window
+   * at four characters a token (DEFAULT_CONTEXT_WINDOW's with no model), or the tests' budget.
+   */
+  budgetFor(model: ModelRef | null): number {
+    if (this.deps.contextCharBudget != null) return this.deps.contextCharBudget;
+    const window = model != null ? contextWindow(model, this.deps.models()?.contextWindows) : DEFAULT_CONTEXT_WINDOW;
+    return window * 4 * 0.9;
+  }
+
+  /**
+   * The budget for the agent's own model, which every session of the agent is read against (a step
+   * on the fallback model too), and a task thread inherits by: the chat and its threads read alike.
+   */
+  agentBudget(agentId: string): number {
+    const resolution = this.resolveFor(agentId);
+    return this.budgetFor(resolution.ok ? resolution.model.ref : null);
+  }
+
+  /**
+   * The session's stored snapshot, what it is checked against as things are now, and why its next
+   * step takes a new one (null when it sends this one). Besides the conversation, the settings and
+   * the tool list: a note counts only while the model can still read it, so once the request no
+   * longer holds the conversation's start (the budget left something out), memories and skills
+   * that differ from those the snapshot's system prompt lists take a new one ("window"). `pending`
+   * is a message about to be written, which the next request will hold too.
+   */
+  private promptCheck(c: Conversation, row: AgentSummary, pending?: PendingMessage): PromptCheck {
+    const store = this.deps.store;
+    // `head` is the base part as basePrompt renders it; `base` adds the learned part's frame (its settings).
+    const head = this.basePrompt(row, c.sessionId);
+    const base = joinPrompt(head, this.learnedPrompt(row, [], []));
+    const tools = this.toolSpecs(row, c.sessionId);
+    const key = toolsKey(tools);
+    const entries = store.entries(c.agentId, c.sessionId);
+    const epoch = conversationKey(entries);
+    const current = store.promptSnapshot(c.agentId, c.sessionId);
+    const taken = { head, base, tools, key, epoch };
+    if (current == null) return { ...taken, current, changed: "new" };
+    let changed = snapshotReason(current, epoch, base, key);
+    if (changed == null && learnedDiffers(current.rendered, this.learnedNow(c.agentId))) {
+      // Over what the model reads, sized as the budget guard sizes it: entries before a compaction's
+      // cut are not left out by the window (a summary resets the prompt, which then lists them).
+      const k = latestCompaction(entries);
+      const items = readItems(entries, k);
+      if (pending != null) items.push(pendingItem(pending));
+      if (windowDropped(items, this.agentBudget(c.agentId), k)) changed = "window";
+    }
+    return { ...taken, current, changed };
+  }
+
+  /** The memories and skills the agent's prompt would list now. */
+  private learnedNow(agentId: string): LearnedState {
+    return learnedState(this.deps.store.listMemories(agentId), this.invocableSkills(agentId));
+  }
+
+  /**
+   * The notes for a user message about to be written to the session (`pending`, without them): what
+   * the agent learned outside the conversation since its model was last told, which the snapshot
+   * then counts as told. None when the session's next step won't send the snapshot it has: it takes
+   * a new one, which lists them all, or it has none (a bot on Claude Code). The check is promptCheck's,
+   * with the message and its notes in the conversation, and a new snapshot it finds for the window
+   * is recorded for the next step to take, so a change is a note or a new snapshot, never both and
+   * never neither. One gap: if the base or the tool list differs only at the moment the message is
+   * created (and is back by the next step), the note is held back and goes with the next message.
+   */
+  private contextNotesFor(c: Conversation, row: AgentSummary, pending: PendingMessage): string[] {
+    const stored = this.deps.store.promptSnapshot(c.agentId, c.sessionId);
+    if (stored == null) return [];
+    const now = this.learnedNow(c.agentId);
+    const notes = learnedNotes(stored.learned, now);
+    const { current, changed } = this.promptCheck(c, row, { ...pending, message: { ...pending.message, contextNotes: notes } });
+    if (changed === "window") this.resetPrompt(c.agentId, c.sessionId, "window");
+    if (current == null || changed != null) return [];
+    if (notes.length > 0) this.deps.store.setPromptSnapshot(c.agentId, c.sessionId, { ...current, learned: now });
+    return notes;
+  }
+
+  /** Counts what the bot changed itself (from `before` to `after`) as told: its tool call says so. */
+  private toldOfOwnChange(c: Conversation, before: LearnedState, after: LearnedState): void {
+    const snapshot = this.deps.store.promptSnapshot(c.agentId, c.sessionId);
+    if (snapshot == null || !this.current(c) || learnedNotes(before, after).length === 0) return;
+    this.deps.store.setPromptSnapshot(c.agentId, c.sessionId, { ...snapshot, learned: applyDelta(snapshot.learned, before, after) });
+  }
+
+  /** Drops the session's prompt snapshot, so its next step takes a new one, for `reason` (a compaction's). */
+  resetPrompt(agentId: string, sessionId: string, reason: PromptSnapshot["reason"]): void {
+    this.deps.store.setPromptSnapshot(agentId, sessionId, undefined);
+    this.promptResets.set(conversation(agentId, sessionId).key, reason);
+  }
+
+  /**
+   * The user took text out of the agent's memory (deleted or edited a memory, or rejected one that
+   * waited for review): every session with a snapshot drops it, so the text stops being sent and the
+   * next step takes a new one for the settings. What the user adds or approves, and what the bot
+   * changes itself, still reach the model as notes (or its own tool call) instead.
+   */
+  userRemovedMemory(agentId: string): void {
+    for (const sessionId of [MAIN_SESSION, ...this.deps.store.sessionIds(agentId)]) {
+      if (this.deps.store.promptSnapshot(agentId, sessionId) != null) this.resetPrompt(agentId, sessionId, "settings");
+    }
   }
 
   // ---- Claude Code engine ---------------------------------------------------------------
@@ -1544,7 +2381,7 @@ export class Harness {
     }
     for (const message of pending) {
       const attachments = entries.filter((entry): entry is UserAttachmentEntry => entry.kind === "user-attachment" && entry.turn === message.turn);
-      const lines = [`[Sent ${formatTime(message.timestampMs)}]`, ...(message.voiceMemo != null ? [voiceMemoNote(message.voiceMemo)] : []), `${pageEditsNote(message.pageEdits ?? [])}${replyContext(message)}${message.content}`];
+      const lines = [`[Sent ${formatTime(message.timestampMs)}]`, ...sentViaLine(message), ...(message.voiceMemo != null ? [voiceMemoNote(message.voiceMemo)] : []), `${pageEditsNote(message.pageEdits ?? [])}${replyContext(message)}${message.content}`];
       if (message.skill != null) lines.push("", invokedSkillText(message.skill, message.source === "automation"));
       if (attachments.length > 0) lines.push("Attached files:", ...attachments.map((attachment) => `- ${attachment.file_path}`));
       blocks.push(lines.join("\n"));
@@ -1865,6 +2702,11 @@ function sanitizeToolName(name: string): string {
   return name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
+/** Prompt lines joined into text, with no two blank lines in a row. */
+function collapseBlankLines(lines: string[]): string {
+  return lines.filter((line, index, all) => !(line === "" && all[index - 1] === "")).join("\n");
+}
+
 function parseToolArgs(text: string): { args: Record<string, unknown>; error: string | null } {
   try {
     const parsed = JSON.parse(text || "{}");
@@ -1875,101 +2717,57 @@ function parseToolArgs(text: string): { args: Record<string, unknown>; error: st
   }
 }
 
-type UserItem = { kind: "user"; message: MessageEntry; attachments: UserAttachmentEntry[]; seq: number; entries: TranscriptEntry[] };
-type StepItem = { kind: "step"; reply: MessageEntry | null; texts: string[]; calls: ToolCallEntry[]; seq: number; entries: TranscriptEntry[] };
+/** What promptCheck found: the prompt's parts as they would be taken now, the stored snapshot, and why a new one is due (null: none is). */
+type PromptCheck = { head: string; base: string; tools: ToolSpec[]; key: string; epoch: string } & (
+  | { current: PromptSnapshot; changed: PromptSnapshot["reason"] | null }
+  | { current: undefined; changed: "new" }
+);
 
-/** Items in order of first appearance: user prompts (with attachments) and model steps grouped by (turn, step); `seq` is the first entry's, `entries` all of them. */
-function conversationItems(entries: TranscriptEntry[]): Array<UserItem | StepItem> {
-  const items: Array<UserItem | StepItem> = [];
-  const steps = new Map<string, StepItem>();
-  const userByTurn = new Map<number, UserItem>();
-  for (const entry of entries) {
-    if (entry.kind === "message" && entry.role === "user") {
-      const item: UserItem = { kind: "user", message: entry, attachments: [], seq: entry.seq, entries: [entry] };
-      userByTurn.set(entry.turn, item);
-      items.push(item);
-    } else if (entry.kind === "user-attachment") {
-      const item = userByTurn.get(entry.turn);
-      item?.attachments.push(entry);
-      item?.entries.push(entry);
-    } else if ((entry.kind === "message" && entry.role === "assistant") || entry.kind === "tool-call") {
-      const key = `${entry.turn}:${entry.step}`;
-      let item = steps.get(key);
-      if (item == null) {
-        item = { kind: "step", reply: null, texts: [], calls: [], seq: entry.seq, entries: [] };
-        steps.set(key, item);
-        items.push(item);
-      }
-      item.entries.push(entry);
-      if (entry.kind === "tool-call") item.calls.push(entry);
-      else {
-        item.reply ??= entry;
-        if (entry.content.length > 0) item.texts.push(entry.content);
-      }
-    }
-  }
-  return items;
+/** The system prompt from its base part and a learned part, as every prompt the harness builds joins them. */
+function joinPrompt(base: string, learned: string): string {
+  return `${base}\n\n${learned}`;
 }
-
-/** The first item the model reads: the newest items within the character budget, starting at a prompt. */
-function budgetStart(items: Array<UserItem | StepItem>): number {
-  let budget = CONTEXT_CHAR_BUDGET;
-  let start = items.length;
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    budget -=
-      item.kind === "user"
-        ? item.message.content.length + (item.message.skill?.body.length ?? 0) + (item.message.replyQuote?.length ?? 0) + (item.message.pageEdits?.length ?? 0) * 300 + 500 + item.attachments.length * IMAGE_CHAR_COST
-        : item.texts.join("").length +
-          item.calls.reduce((n, c) => n + JSON.stringify(c.detail?.args ?? {}).length + Math.min(c.detail?.output.length ?? 0, outputLimit(c.name)) + 200 + (c.detail?.image != null ? IMAGE_CHAR_COST : 0), 0);
-    if (budget < 0) break;
-    start = i;
-  }
-  while (start < items.length && items[start].kind !== "user") start++;
-  return start;
-}
-
-/** The entries the model reads: prompts, their attachments, replies and tool calls (hidden messages to the agent too). */
-const readByModel = (entry: TranscriptEntry) => entry.kind === "message" || entry.kind === "user-attachment" || entry.kind === "tool-call";
 
 /**
- * What a task thread made from `root` inherits of the conversation: the entries the model reads, up
- * to and including the root's (a prompt with its attachments, a model step with its tool calls), as
- * far back as the model would read at that point. "writing" while a step it would inherit is still
- * being written; "too-long" when the model can't read even the turn the root is in (its prompt and
- * steps up to the root are over the context budget), which would leave the thread with nothing.
+ * What a task thread made from `root` inherits of the conversation: the latest compaction whose cut
+ * is at or before the root (its `keptFromSeq`, which a stub-only entry carrying an earlier cut has
+ * too; for one with no cut at all, its `stubBeforeSeq`), if any, then the entries the model reads through it, up to and including the root's (a prompt with
+ * its attachments, a model step with its tool calls), as far back as the model would read at that
+ * point. The copies keep their seqs, so the compaction's cut and stub boundary apply to them as they
+ * do in the chat. "writing" while a step it would inherit is still being written; "too-long" when the
+ * model can't read even the turn the root is in (its prompt and steps up to the root, from the cut
+ * on, are over the context budget), which would leave the thread with nothing.
+ * `budgetChars` is the chat's (Harness.agentBudget), so the thread starts from what the chat's model reads.
  */
-export function forkedEntries(entries: TranscriptEntry[], root: TranscriptEntry): TranscriptEntry[] | "writing" | "too-long" {
+export function forkedEntries(entries: TranscriptEntry[], root: TranscriptEntry, budgetChars: number = CONTEXT_CHAR_BUDGET): TranscriptEntry[] | "writing" | "too-long" {
+  // Chosen by its cut: a stub-only entry carrying an older cut is chosen by that cut, even when its
+  // stub line is after the root, so the thread reads stubs where the chat does. Only an entry with no
+  // cut is chosen by its stub line. One whose cut is after the root would summarise what the thread reads in full.
+  const k = latestCompaction(entries.filter((entry) => entry.kind === "compaction" && (entry.keptFromSeq ?? entry.stubBeforeSeq) <= root.seq));
   // A prompt and a model step come whole or not at all, in the order the model reads them (where
   // each first appears): a step's tool calls (and their results) are written after its reply, and a
   // Claude Code turn's entries after its first can come after a prompt sent meanwhile.
-  const items = conversationItems(entries.filter(readByModel));
+  const items = readItems(entries.filter(readByModel), k);
   const at = items.findIndex((item) => item.entries.some((entry) => entry.id === root.id));
   const upToRoot = items.slice(0, at >= 0 ? at + 1 : items.filter((item) => item.seq <= root.seq).length);
   if (upToRoot.some((item) => item.entries.some((entry) => (entry.kind === "message" && entry.isStreaming) || (entry.kind === "tool-call" && entry.status === "pending")))) return "writing";
-  const start = budgetStart(upToRoot);
-  if (start >= upToRoot.length) return upToRoot.length > 0 ? "too-long" : [];
+  const start = budgetStart(upToRoot, budgetChars, k);
+  if (upToRoot.length > 0 && start >= upToRoot.length) return "too-long";
   const inherited = new Set(upToRoot.slice(start).flatMap((item) => item.entries));
-  return entries.filter((entry) => inherited.has(entry));
-}
-
-function toolResultText(call: ToolCallEntry): string {
-  const detail = call.detail;
-  if (detail == null) return call.status === "done" ? "Done." : "No result.";
-  if (call.status === "done") return truncateMiddle(detail.output || "(no output)", outputLimit(call.name));
-  if (call.status === "failed") return `Error: ${detail.error ?? "unknown error"}${detail.output ? `\n\nOutput before the error:\n${truncateMiddle(detail.output, MODEL_OUTPUT_LIMIT / 2)}` : ""}`;
-  return "No result (the run was interrupted).";
-}
-
-export function truncateMiddle(text: string, limit: number): string {
-  if (text.length <= limit) return text;
-  const head = Math.floor(limit * 0.6);
-  const tail = limit - head;
-  return `${text.slice(0, head)}\n…[${text.length - limit} characters omitted]…\n${text.slice(text.length - tail)}`;
+  const copied = entries.filter((entry) => inherited.has(entry));
+  return k != null ? [k, ...copied] : copied;
 }
 
 function formatTime(ms: number): string {
   return new Date(ms).toLocaleString("en-US", { weekday: "short", year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+/** What a user message's header says of the channel it came from, built from the stored entry so it is the same on every step. */
+const SENT_VIA: Record<ChannelId, string> = { "whatsapp-linked": "[Sent from WhatsApp on the user's phone]" };
+
+function sentViaLine(message: MessageEntry): string[] {
+  const line = message.via != null ? SENT_VIA[message.via] : undefined;
+  return line != null ? [line] : [];
 }
 
 /** What the model reads before a voice memo's transcript, so it knows the words were spoken and transcribed. */
@@ -1984,6 +2782,8 @@ export function describeError(error: unknown): string {
     if (error.code === "subscription_sharing_user_not_eligible") return "Your ChatGPT plan can't be used for these requests (an account, workspace or policy restriction). Use an OpenAI API key instead, or another provider.";
     if (error.code === "subscription_sharing_unsupported_capability") return `The ChatGPT plan route doesn't support part of this request: ${error.body.slice(0, 300)}`;
     if (error.status === 401 || error.status === 403) return `${error.provider} rejected the credentials (${error.status}). Check Settings → Models.`;
+    // No HTTP answer at all: the connection failed.
+    if (error.status === 0) return classifyModelError(error).message;
     if (error.status === 404) return `${error.provider}: the model or endpoint was not found: ${error.body.slice(0, 300)}`;
     if (error.status === 429) return `${error.provider} is rate-limiting requests. Try again shortly.`;
     if (error.status === 529 || error.code === "overloaded_error") return `${error.provider} is overloaded right now. Try again shortly.`;

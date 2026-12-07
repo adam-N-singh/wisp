@@ -198,6 +198,35 @@ test("each member's room session gets the room section and, per turn, one messag
   }
 });
 
+test("a member's room session sends the same system prompt and tools each turn; another member's new description takes it one new snapshot", async () => {
+  const { say, settled, asked, store, room } = await roomSetup((_request, name) => ({ text: `${name} here.` }));
+  const session = groupSessionId(room.id);
+  say("@Atlas one");
+  await settled();
+  say("@Atlas two");
+  await settled();
+  const [first, second] = asked("Atlas");
+  assert.equal(second.system, first.system);
+  assert.equal(JSON.stringify(second.body.tools), JSON.stringify(first.body.tools));
+  assert.equal(store.promptSnapshot("atlas", session)?.reason, "new");
+
+  // Scout's description is in Atlas's room section: a setting of that session's prompt.
+  store.putAgent({ ...store.getAgent("scout")!, description: "Finds and checks things." });
+  say("@Atlas three");
+  await settled();
+  const taken = store.promptSnapshot("atlas", session)!;
+  assert.equal(taken.reason, "settings");
+  say("@Atlas four");
+  await settled();
+  const [, , third, fourth] = asked("Atlas");
+  assert.match(third.system, /- Scout: Finds and checks things\./);
+  assert.notEqual(third.system, first.system);
+  assert.equal(fourth.system, third.system);
+  assert.equal(JSON.stringify(fourth.body.tools), JSON.stringify(first.body.tools));
+  assert.deepEqual(store.promptSnapshot("atlas", session), taken, "one new snapshot, not one a turn");
+  assert.equal(store.promptSnapshot("atlas", MAIN_SESSION), undefined, "Atlas's own chat has none: it never ran");
+});
+
 test("a member's @mention gives another a turn, up to 3 bot hops; the last hop is told it's winding down and its mentions start nothing", async () => {
   const next: Record<string, string> = { Scout: "Atlas", Atlas: "Echo", Echo: "Scout" };
   const { say, settled, turns, asked } = await roomSetup((_request, name) => ({ text: `Over to you, @${next[name]}.` }), { members: [["scout", "Scout"], ["atlas", "Atlas"], ["echo", "Echo"]] });
@@ -255,6 +284,26 @@ test("a turn past its deadline times out, but waiting for the user's approval do
   await settled();
   assert.deepEqual(turns(), ["Atlas@0 SENT"]);
   assert.equal(posts().at(-1), "Atlas: Atlas ran it.");
+});
+
+test("a member whose helper writes a summary for longer than the deadline still compacts and answers", async () => {
+  const HELPER = { provider: "custom" as const, model: "helper-1" };
+  const { say, settled, turns, store, room, model } = await roomSetup((request, name) => (request.body.model === HELPER.model ? { text: "## Goal\nKeep the room going", delayMs: 800 } : { text: `${name} here.` }), {
+    deadlineMs: 300,
+  });
+  model!.models.contextWindows = { "custom:scripted-1": 32_000 };
+  model!.models.helperModel = HELPER;
+  const session = groupSessionId(room.id);
+  const compactions = () => store.entries("scout", session).filter((entry) => entry.kind === "compaction");
+  for (let n = 1; n <= 8 && compactions().length === 0; n++) {
+    say(`@Scout post ${n} ${"x".repeat(16_000)}`);
+    await settled(`round ${n}`);
+    assert.deepEqual(turns(), ["Scout@0 SENT"], `round ${n}`);
+  }
+  const [k, ...more] = compactions();
+  assert.equal(more.length, 0);
+  assert.equal(k.kind === "compaction" ? k.summary : null, "## Goal\nKeep the room going", "the helper's summary, written past the deadline");
+  assert.ok(!store.entries(room.id).some((entry) => entry.kind === "notice" && entry.text.includes("didn’t answer in time")));
 });
 
 test("Stop interrupts every member's turn in the room", async () => {

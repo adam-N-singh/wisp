@@ -371,16 +371,13 @@ test("harness: a local tool's ask-user result becomes a question card, and the c
 });
 
 test("harness: a browser call while the PC isn't connected says so", async () => {
-  // Offered when the model was asked, gone by the time the call runs: the PC went away in between.
-  let online = true;
+  // Offered when the model was asked, gone by the time the call runs (once the step has recorded it): the PC went away in between.
+  let recorded = () => false;
   const { store, send, toolCall } = harnessWith(
-    () => {
-      const tools = online ? [descriptor("browser_snapshot")] : [];
-      online = false;
-      return tools;
-    },
+    () => (recorded() ? [] : [descriptor("browser_snapshot")]),
     async () => ({ kind: "error", message: "unreachable" }),
   );
+  recorded = () => toolCall() != null;
   send("/tool browser_snapshot {}");
   await until(() => toolCall()?.status === "failed" && !store.getAgent("a1")!.isRunning);
   assert.match(toolCall()?.detail?.error ?? "", /The agent browser runs on the user's PC, which isn't connected right now/);
