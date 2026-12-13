@@ -12,9 +12,15 @@ import { DETAILS } from "../../src/box/channels/whatsapp-linked/adapter";
 import { NO_KEY } from "../../src/box/channels/service";
 import type { ChannelStatus } from "../../src/shared/channels";
 import {
+  APPROVALS_LABEL,
+  APPROVALS_SENTENCE,
+  PC_APPROVALS_LABEL,
+  PC_APPROVALS_SENTENCE,
+  pcApprovalsSwitch,
   codeShown,
   countdownText,
   DELIVERIES,
+  permissionStatusText,
   deliverField,
   deliveryOffered,
   deliveryShown,
@@ -33,7 +39,7 @@ import {
 } from "../../src/renderer/components/reach";
 import { channels, hasPairedPhone, refreshChannels, startChannels } from "../../src/renderer/store/channels";
 
-const state = (patch: Partial<ChannelsState> = {}): ChannelsState => ({ whatsapp: { state: "off", mode: "dedicated" }, owners: [], pairing: null, ignored: 0, pairingCancelled: false, ...patch });
+const state = (patch: Partial<ChannelsState> = {}): ChannelsState => ({ whatsapp: { state: "off", mode: "dedicated" }, onThisPc: true, owners: [], pairing: null, ignored: 0, pairingCancelled: false, ...patch });
 
 test("the status line says what the link is doing, the error's own words in the error colour", () => {
   assert.deepEqual(statusLine({ state: "off" }), { text: "Not linked.", error: false });
@@ -90,7 +96,7 @@ test("Unlink, offered while a saved link connects or reconnects, says where to r
 });
 
 test("paired phones are listed, each removable, whether or not WhatsApp is linked; Add my phone only while linked", () => {
-  const owner = { chat: "15550002@s.whatsapp.net", number: "15550002", pairedAt: 1, label: "Pixel" };
+  const owner = { chat: "15550002@s.whatsapp.net", number: "15550002", pairedAt: 1, label: "Pixel", approvals: false, pcApprovals: false };
   const linked = { state: "connected" as const, number: "15550001", mode: "dedicated" as const };
   assert.deepEqual(phoneSection(state({ whatsapp: linked })), { shown: true, add: true, list: false, linkHint: false, ignored: null });
   assert.deepEqual(phoneSection(state({ whatsapp: linked, owners: [owner], ignored: 4 })), { shown: true, add: true, list: true, linkHint: false, ignored: "Messages ignored: 4" });
@@ -181,7 +187,7 @@ test("the store reads the state when it starts and on every reconnect, takes eac
   assert.deepEqual(channels.get(), state());
   assert.equal(hasPairedPhone(channels.get()), false);
 
-  const owner = { chat: "15550002@s.whatsapp.net", number: "15550002", pairedAt: 1, label: "Pixel" };
+  const owner = { chat: "15550002@s.whatsapp.net", number: "15550002", pairedAt: 1, label: "Pixel", approvals: false, pcApprovals: false };
   fake.emit("channels", state({ whatsapp: { state: "connected", number: "15550001", mode: "dedicated" }, owners: [owner] }));
   assert.equal(channels.get()?.whatsapp.state, "connected");
   assert.equal(hasPairedPhone(channels.get()), true);
@@ -209,4 +215,31 @@ test("the store reads the state when it starts and on every reconnect, takes eac
   fake.answer.channelsState = async () => Promise.reject(new Error("offline"));
   await refreshChannels();
   assert.deepEqual(channels.get(), state({ whatsapp: { state: "off", mode: "self" } }));
+});
+
+test("a settled permission card says when a paired phone answered it, and which", () => {
+  const phone = { via: "whatsapp-linked" as const, number: "15550001", label: "+15550001" };
+  assert.equal(permissionStatusText({ status: "allowed" }), "Allowed once");
+  assert.equal(permissionStatusText({ status: "allowed", answeredFrom: phone }), "Allowed once from your phone (+15550001)");
+  assert.equal(permissionStatusText({ status: "denied", answeredFrom: phone }), "Denied from your phone (+15550001)");
+  assert.equal(permissionStatusText({ status: "denied" }), "Denied");
+  assert.equal(permissionStatusText({ status: "always" }), "Always allowed");
+  assert.equal(permissionStatusText({ status: "pending" }), "");
+});
+
+test("the approvals switch's sentence says what it allows and what still needs the PC", () => {
+  assert.equal(APPROVALS_LABEL, "Approve from this phone");
+  assert.match(APPROVALS_SENTENCE, /allow once or refuse/);
+  assert.match(APPROVALS_SENTENCE, /Vault fills, high-risk actions, MCP servers run as programs and anything on this PC still need the PC\.$/);
+});
+
+test("the second switch shows only while the box runs on this PC, works only with the first on, and its sentence says what it allows and the risk", () => {
+  assert.deepEqual(pcApprovalsSwitch({ onThisPc: true }, { approvals: true }), { shown: true, enabled: true });
+  assert.deepEqual(pcApprovalsSwitch({ onThisPc: true }, { approvals: false }), { shown: true, enabled: false });
+  assert.deepEqual(pcApprovalsSwitch({ onThisPc: false }, { approvals: true }), { shown: false, enabled: false });
+  assert.equal(PC_APPROVALS_LABEL, "Also approve commands and file edits on this PC");
+  assert.match(PC_APPROVALS_SENTENCE, /commands/);
+  assert.match(PC_APPROVALS_SENTENCE, /agent's own folder/);
+  assert.match(PC_APPROVALS_SENTENCE, /high-risk/);
+  assert.match(PC_APPROVALS_SENTENCE, /whoever has this phone/i);
 });

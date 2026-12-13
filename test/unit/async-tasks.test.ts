@@ -142,6 +142,20 @@ test("run_shell: background starts at once, and a command past its timeout goes 
   assert.match(end.view.output, /first[\s\S]*second/, "its output went on into the log");
 });
 
+test("run_shell: a command a phone approved is stopped at its timeout, never left running in the background", async () => {
+  const { dir, shells } = daemonShells();
+  const context = { agentId: "a1", cwd: dir, wasmDir: process.env.TEST_WASM_DIR!, signal: new AbortController().signal, progress: () => undefined, shells, host: {}, phoneApproved: true } as unknown as ToolContext;
+  const slow = usesPowerShell ? "Write-Output 'first'; Start-Sleep -Seconds 4; Write-Output 'second'" : "echo first; sleep 4; echo second";
+  const started = Date.now();
+  const stopped = await LOCAL_TOOLS.run_shell.execute({ command: slow, timeout_ms: 1_000 }, context);
+  assert.ok(Date.now() - started < 3_500, "the call returns at its timeout");
+  assert.equal(stopped.task, undefined, "no background command");
+  assert.deepEqual(shells.snapshot(), [], "nothing adopted");
+  assert.match(stopped.output, /first/);
+  assert.doesNotMatch(stopped.output, /second/);
+  assert.match(stopped.output, /Stopped at its timeout \(1\.0s\):\sa command approved from a phone isn't left running\.$/);
+});
+
 test("background commands: a restarted daemon marks those it can't see as lost", () => {
   const bootedAt = Math.round(Date.now() - os.uptime() * 1000);
   const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;

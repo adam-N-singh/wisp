@@ -443,6 +443,8 @@ export interface LocalToolPermissionAsk {
    * The subagent that asks, on its card's copy in the parent's chat: the card reads "{title}: …".
    */
   subagent?: { id: string; parentAgentId: AgentId; title: string; type: string };
+  /** The request was answered from a paired phone (allowed once or refused), and which: its number (digits only) and its label in Settings → Reach. */
+  answeredFrom?: { via: ChannelId; number: string; label: string };
 }
 
 /** An HTML fragment the agent showed (show_visualization), run in a sandboxed frame (src/shared/visualization.ts). */

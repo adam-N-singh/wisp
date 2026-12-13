@@ -1,5 +1,6 @@
 // Who may talk to the bots from a phone: the owners, each identified by the
-// chat id recorded when they paired, and the per-chat state the router keeps
+// chat id recorded when they paired, with whether they may answer approvals
+// from the phone (off until the app turns it on), and the per-chat state the router keeps
 // (which bot the chat talks to, quiet mode, the last message's time). A phone
 // becomes an owner by sending the six-digit pairing code the app shows. The
 // code is a credential: it is drawn from node:crypto, compared in constant
@@ -29,7 +30,8 @@ export interface ChatState {
 
 const DEFAULT_CHAT: ChatState = { agentId: null, quietUntil: 0, lastInboundAt: 0 };
 
-const ownerSchema = z.object({ chat: z.string().min(1), number: z.string(), pairedAt: z.number(), label: z.string() });
+/** `approvals` is absent in a file saved before it existed: read as false. */
+const ownerSchema = z.object({ chat: z.string().min(1), number: z.string(), pairedAt: z.number(), label: z.string(), approvals: z.boolean().optional(), pcApprovals: z.boolean().optional() });
 const chatStateSchema = z.object({ agentId: z.string().nullable(), quietUntil: z.number(), lastInboundAt: z.number() });
 /** The whole file: anything else is a file that can't be read, not an empty one. */
 const storedSchema = z.object({
@@ -123,7 +125,7 @@ export class Owners {
       return false;
     }
     const number = numberOf(chat);
-    const owner: ChannelOwner = { chat, number, pairedAt: this.now(), label: labelFor(chat, number) };
+    const owner: ChannelOwner = { chat, number, pairedAt: this.now(), label: labelFor(chat, number), approvals: false, pcApprovals: false };
     this.code = null;
     this.save({ owners: [...this.owners, owner] });
     return true;
@@ -144,6 +146,37 @@ export class Owners {
     const chats = new Map(this.chats);
     for (const owner of removed) chats.delete(owner.chat);
     this.save({ owners: this.owners.filter((owner) => owner.number !== number), chats });
+  }
+
+  /**
+   * Whether every owner with this number may answer approvals from their phone (Settings → Reach, through
+   * the gateway's changePhoneApprovals; nothing a phone sends reaches this). False when no owner has it.
+   * Turned off, the second switch (approvals on this PC) goes off with it.
+   */
+  setApprovals(number: string, allowed: boolean): boolean {
+    if (!this.owners.some((owner) => owner.number === number)) return false;
+    this.save({ owners: this.owners.map((owner) => (owner.number === number ? { ...owner, approvals: allowed, ...(allowed ? {} : { pcApprovals: false }) } : owner)) });
+    return true;
+  }
+
+  /** Whether the chat is an owner's that turned approvals from the phone on. */
+  approvesFromPhone(chat: string): boolean {
+    return this.owners.some((owner) => owner.chat === chat && owner.approvals === true);
+  }
+
+  /**
+   * Whether every owner with this number may also approve commands and file edits on this PC from their phone
+   * (Settings → Reach, the box on this PC only, through the gateway's changePhonePcApprovals). False when no owner has it.
+   */
+  setPcApprovals(number: string, allowed: boolean): boolean {
+    if (!this.owners.some((owner) => owner.number === number)) return false;
+    this.save({ owners: this.owners.map((owner) => (owner.number === number ? { ...owner, pcApprovals: allowed } : owner)) });
+    return true;
+  }
+
+  /** Whether the chat is an owner's with both switches on: approvals from the phone, and of commands and file edits on this PC. */
+  approvesPcFromPhone(chat: string): boolean {
+    return this.owners.some((owner) => owner.chat === chat && owner.approvals === true && owner.pcApprovals === true);
   }
 
   ignored(): number {
@@ -211,7 +244,7 @@ function parseStored(raw: unknown): Stored {
   const parsed = storedSchema.safeParse(raw);
   if (!parsed.success) throw new SealedUnreadableError();
   const owners: ChannelOwner[] = [];
-  for (const owner of parsed.data.owners) if (!owners.some((known) => known.chat === owner.chat)) owners.push(owner);
+  for (const owner of parsed.data.owners) if (!owners.some((known) => known.chat === owner.chat)) owners.push({ ...owner, approvals: owner.approvals === true, pcApprovals: owner.pcApprovals === true });
   return { owners, chats: { ...parsed.data.chats }, ignored: parsed.data.ignored };
 }
 

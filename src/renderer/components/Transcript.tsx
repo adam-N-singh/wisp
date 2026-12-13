@@ -44,6 +44,7 @@ import { Icon, type IconName, SentViaMark } from "./icons";
 import { Markdown } from "./Markdown";
 import { FeedbackReasons, MessageFooter, MessageToolbar, ReplyQuote } from "./MessageActions";
 import { PageCard, PageEditsLine } from "./PageCard";
+import { permissionStatusText } from "./reach";
 import { TaskCard } from "./Threads";
 import { timestampLabel } from "./time";
 import { rowKey, toRows } from "./transcript-rows";
@@ -800,7 +801,7 @@ function PermissionCard({ target, ask: fromBox }: { target: CardTarget; ask: Loc
   useEffect(() => {
     void main.describeToolApproval({ requestId: fromBox.requestId }).then(setOnThisPc).catch(() => undefined);
   }, [fromBox.requestId]);
-  const ask: LocalToolPermissionAsk = onThisPc != null ? { ...onThisPc, requestId: fromBox.requestId, status: fromBox.status } : fromBox;
+  const ask: LocalToolPermissionAsk = onThisPc != null ? { ...onThisPc, requestId: fromBox.requestId, status: fromBox.status, ...(fromBox.answeredFrom != null ? { answeredFrom: fromBox.answeredFrom } : {}) } : fromBox;
   const resolve = async (resolution: "allow-once" | "always" | "deny" | "never") => {
     setBusy(true);
     try {
@@ -810,7 +811,7 @@ function PermissionCard({ target, ask: fromBox }: { target: CardTarget; ask: Loc
     }
   };
   const settled = ask.status !== "pending";
-  const statusText = { allowed: "Allowed once", always: "Always allowed", denied: "Denied", never: "Denied — won’t ask again", expired: "Expired", pending: "" }[ask.status];
+  const statusText = permissionStatusText(ask);
   return (
     <div className={`permission-card${settled ? " permission-card--settled" : ""}${ask.risk === "dangerous" ? " permission-card--danger" : ""}`}>
       <div className="permission-card__head">

@@ -9,6 +9,11 @@ import { gateway } from "../bridge";
 import { channels, refreshChannels } from "../store/channels";
 import { useStore } from "../store/store";
 import {
+  APPROVALS_LABEL,
+  APPROVALS_SENTENCE,
+  PC_APPROVALS_LABEL,
+  PC_APPROVALS_SENTENCE,
+  pcApprovalsSwitch,
   codeShown,
   groupCode,
   INTRO,
@@ -205,6 +210,9 @@ function YourPhone({ state, section, busy, run }: { state: ChannelsState; sectio
               onRemove={() => setRemoving(owner.chat)}
               onCancel={() => setRemoving(null)}
               onConfirm={() => void run("remove", () => gateway.removePhoneOwner({ number: owner.number })).then(() => setRemoving(null))}
+              onApprovals={(allowed) => void run("approvals", () => gateway.changePhoneApprovals({ number: owner.number, allowed }))}
+              pcSwitch={pcApprovalsSwitch(state, owner)}
+              onPcApprovals={(allowed) => void run("approvals", () => gateway.changePhonePcApprovals({ number: owner.number, allowed }))}
             />
           ))}
         </ul>
@@ -222,13 +230,60 @@ function usePastOnArrival(pairing: ChannelsState["pairing"]): boolean {
   return useMemo(() => code != null && expiresAt != null && secondsLeft(expiresAt, Date.now()) === 0, [code, expiresAt]);
 }
 
-function OwnerRow({ owner, busy, removing, onRemove, onCancel, onConfirm }: { owner: ChannelOwner; busy: boolean; removing: boolean; onRemove(): void; onCancel(): void; onConfirm(): void }) {
+function OwnerRow({
+  owner,
+  busy,
+  removing,
+  onRemove,
+  onCancel,
+  onConfirm,
+  onApprovals,
+  pcSwitch,
+  onPcApprovals,
+}: {
+  owner: ChannelOwner;
+  busy: boolean;
+  removing: boolean;
+  onRemove(): void;
+  onCancel(): void;
+  onConfirm(): void;
+  onApprovals(allowed: boolean): void;
+  pcSwitch: { shown: boolean; enabled: boolean };
+  onPcApprovals(allowed: boolean): void;
+}) {
   const name = owner.label !== "" ? owner.label : `+${owner.number}`;
   return (
     <li className="vault-list__item">
       <div className="vault-list__text">
         <div className="vault-list__label">{name}</div>
         <div className="vault-list__meta">Paired {new Date(owner.pairedAt).toLocaleDateString()}</div>
+        <label className="reach-approvals">
+          <span className={`switch${busy ? " switch--disabled" : ""}`}>
+            <input type="checkbox" role="switch" checked={owner.approvals === true} disabled={busy} onChange={(event) => onApprovals(event.target.checked)} aria-label={`${APPROVALS_LABEL}: ${name}`} />
+            <span />
+          </span>
+          {APPROVALS_LABEL}
+        </label>
+        <p className="form-hint">{APPROVALS_SENTENCE}</p>
+        {pcSwitch.shown ? (
+          <>
+            <label className="reach-approvals">
+              <span className={`switch${busy || !pcSwitch.enabled ? " switch--disabled" : ""}`}>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={owner.pcApprovals === true}
+                  disabled={busy || !pcSwitch.enabled}
+                  onChange={(event) => onPcApprovals(event.target.checked)}
+                  aria-label={`${PC_APPROVALS_LABEL}: ${name}`}
+                />
+                <span />
+              </span>
+              {PC_APPROVALS_LABEL}
+            </label>
+            <p className="form-hint">{PC_APPROVALS_SENTENCE}</p>
+          </>
+        ) : null}
         {removing ? <Confirm question={REMOVE_QUESTION} action="Remove" busy={busy} onConfirm={onConfirm} onCancel={onCancel} /> : null}
       </div>
       {removing ? null : (

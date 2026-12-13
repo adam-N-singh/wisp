@@ -91,7 +91,8 @@ export class Scheduler {
   constructor(
     private readonly store: BoxStore,
     /** Starts the automation's turn; false when it couldn't (its agent is gone). `settled` hears how the turn ended. */
-    private readonly fire: (automation: Automation, settled: RunSettled) => boolean,
+    /** Starts an automation's run; `trigger` says whether Run now ("manual") or the schedule started it. */
+    private readonly fire: (automation: Automation, settled: RunSettled, trigger: AutomationRun["trigger"]) => boolean,
     private readonly onChanged: (agentId: AgentId) => void,
     private readonly skills: { fire(skill: Skill, trigger: AutomationRun["trigger"], settled: RunSettled): boolean; onChanged(agentId: AgentId): void } | null = null,
     private readonly now: () => number = Date.now,
@@ -186,7 +187,7 @@ export class Scheduler {
   private execute(automation: Automation, now: number, trigger: AutomationRun["trigger"]): void {
     const id = randomUUID();
     const later = this.settledLater((failure) => this.settleAutomation(automation.id, id, failure));
-    const run = newRun(id, now, this.now(), trigger, this.fire(automation, later.settled));
+    const run = newRun(id, now, this.now(), trigger, this.fire(automation, later.settled, trigger));
     this.store.putAutomation({ ...automation, lastRunAt: now, nextRunAt: computeNextRun(automation, now), runs: [run, ...automation.runs].slice(0, MAX_RUNS) });
     this.onChanged(automation.agentId);
     later.stored();

@@ -27,6 +27,8 @@ import { DesktopMount } from "./desktop-mount";
 import { McpAuth } from "./mcp-auth";
 import { notifyActivity, notifyUpdateReady } from "./notifications";
 import { ProcessHost } from "./processes";
+import { DaemonBox } from "./box-number";
+import { ToolApprovals } from "./tool-approvals";
 import { normalizeBoxUrl, probeBox, type RemoteBoxAddress, RemoteBoxClient } from "./remote-box";
 import { type SecretName, SecretStore } from "./secrets";
 import { SettingsStore } from "./settings";
@@ -249,11 +251,9 @@ async function main(): Promise<void> {
   // ---- approvals for tools on this PC -------------------------------------------------
   // local-exec registers each card it asks for (content and request id); the coordinator records the
   // user's answer as it relays it; local-exec then runs a call the box resends only with that answer.
-  // A box elsewhere can't approve on the user's behalf, or show different text on the card.
-  const approvals = new Map<string, { ask: PermissionAsk; resolution: "allow-once" | "always" | "deny" | "never" | null; used: boolean; at: number; vaultSpent?: boolean }>();
-  const pruneApprovals = () => {
-    for (const [id, approval] of approvals) if (Date.now() - approval.at > 24 * 60 * 60_000 || approvals.size > 500) approvals.delete(id);
-  };
+  // A box elsewhere can't approve on the user's behalf, or show different text on the card. A paired
+  // phone's allow-once counts only through the box this app started here (tool-approvals.ts).
+  const approvals = new ToolApprovals();
 
   // ---- the vault: logins and contact info, filled into the agent browser without the model seeing them --
   // A fill runs only on an Allow once the user gave on this PC for a card that named that item on that
@@ -505,30 +505,28 @@ async function main(): Promise<void> {
               void refreshRoster();
             }, 300);
           },
-          noteToolApproval: ({ requestId, resolution }) => {
-            const approval = approvals.get(requestId);
-            if (approval != null && approval.resolution == null) approval.resolution = resolution;
-          },
+          noteToolApproval: ({ requestId, resolution }) => approvals.note(requestId, resolution),
         },
         peer.server,
       );
     },
     onLocalExec: (peer: PortPeer) => {
+      // The box this daemon was last given: the box process this app started here, by its number, or null
+      // for a remote box. Main's own record, never anything the box says.
+      /** The box process this daemon serves, when it is still the one this app runs here now. */
+      const daemonBox = new DaemonBox();
+      const localBoxServed = () => daemonBox.served(processes.localBox);
       localExecEmit = serveEdge(
         localHostEdge,
         {
-          gatewayAddress: () => processes.gatewayAddress(),
-          offerToolApproval: ({ requestId, ask }) => {
-            pruneApprovals();
-            approvals.set(requestId, { ask, resolution: null, used: false, at: Date.now() });
+          gatewayAddress: async () => {
+            const connection = await processes.gatewayAddress();
+            daemonBox.resolved(connection.remote === true, processes.localBox);
+            return connection;
           },
-          takeToolApproval: ({ requestId }) => {
-            // Each answer works once; the entry stays so the card keeps showing what was asked.
-            const approval = approvals.get(requestId);
-            if (approval == null || approval.used || approval.resolution == null || approval.resolution === "deny") return null;
-            approval.used = true;
-            return approval.resolution;
-          },
+          offerToolApproval: ({ requestId, ask, phoneApprovable }) => approvals.offer(requestId, ask, phoneApprovable === true ? localBoxServed() : null),
+          takeToolApproval: ({ requestId }) => approvals.take(requestId),
+          takePhoneToolApproval: ({ requestId, shown }) => approvals.takePhone(requestId, shown, localBoxServed()),
           toolPermissionModes: () => settings.get().toolPermissions,
           rememberGrant: ({ toolId, scope }) => {
             const grants = settings.get().standingGrants.filter((grant) => !(grant.toolId === toolId && grant.scope === scope));

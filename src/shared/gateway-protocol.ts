@@ -76,6 +76,11 @@ export interface ToolApproval {
    * possibly on another machine, can't approve on the user's behalf.
    */
   requestId?: string;
+  /**
+   * Given from a paired phone, which was shown `shown`: the daemon asks main to grant it
+   * (main/tool-approvals.ts), which only an allow-once relayed by the box this app started here can get.
+   */
+  phone?: { shown: string };
 }
 
 export type LocalExecRequest =
@@ -108,7 +113,8 @@ export type ToolResult =
       log?: { truncated: boolean; outputBytes: number };
     }
   | { kind: "error"; message: string }
-  | { kind: "needs-approval"; ask: PermissionAsk; approvalId?: string }
+  /** `phoneApprovable`: the daemon offered it to paired phones too (main/tool-approvals.ts decides any answer). */
+  | { kind: "needs-approval"; ask: PermissionAsk; approvalId?: string; phoneApprovable?: boolean }
   | { kind: "blocked"; message: string }
   /** Ask the user this in the chat (an ask_user card), then resend the call with their `answer`. */
   | { kind: "ask-user"; question: string; options: string[] };

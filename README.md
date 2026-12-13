@@ -278,15 +278,84 @@ number for your bots limits the risk.
 unasked messages for a while (`/quiet off` ends it) and `/help` lists these. A bot's own skill runs as `/<skill>`, as
 in the app. Anything else is a message to the current bot.
 
-**What the phone is told**: the bot's reply, a line when it couldn't finish, its questions (with numbered options;
-reply with a number or your own words) and its approval notices. Retries, the switch to a fallback model and
-summarising are shown only in the app. An automation's or scheduled skill's result goes to the phone when its
+**What the phone is told**: for a turn with a message from the phone in it, the bot's reply, a line when it couldn't
+finish, its questions (with numbered options; reply with a number or your own words) and its approval notices. A turn
+started in the app sends the phone nothing (no reply, question, approval notice, typing or failure line), unless a
+message from the phone joins it, which makes it the phone's. The questions and approval notices of a turn no one
+started in the app (an automation's or scheduled skill's, one a background command's end started, a task thread's) go
+to every paired phone that isn't `/quiet`, and `/status` says only that a bot waits for an answer in the app when its
+app-started turn waits. Retries, the switch to a fallback model and summarising are shown only in the app. An automation's or scheduled skill's result goes to the phone when its
 editor's **Send the result to** says This app and my phone (it always goes to the app); that choice shows when a phone
 is paired, or when the result is already set to go to one.
 
-**Approvals** for actions on your PC can't be given from the phone: the notice says what the bot wants to run and
-where, and you approve it at the PC (or send `/stop`). A box that could approve would let a compromised server run
-commands on your PC.
+**Approvals**: an approval notice says what the bot wants to do and where. By default you answer it in the app (or
+send `/stop`). **Approve from this phone**, a switch under each paired phone in Settings → Reach (off until you turn
+it on; no message from a phone changes it), lets that phone answer some requests: their notice ends with
+`Reply "yes 4821" to allow it once, or "no 4821" to refuse.` Only that exact reply, from the chat the code was sent
+to, answers; a plain "yes" is a message to the bot, as before. While approvals are on, a message that is exactly
+"yes" or "no" followed by four digits is read as an answer and never reaches the bot. A phone can only allow once or
+refuse, never **Always allow** or **Never**, and the card in the app then says which phone answered.
+- What a phone can approve: a tool of an MCP server connected by an `https://` address on the internet (not
+  `localhost`, a private, link-local or other reserved address, a name without a dot, or a name such as `*.ts.net` or
+  `*.nip.io` that points back at a PC or a network, which may be on your PC or your network), and an action on the
+  [cloud computer](#cloud-computer) asked with "Ask before running commands" on. The box settles both; neither tool
+  runs on your PC. The app can't rate how risky a connected app's tool is, so the phone is shown the tool's name and
+  all of its arguments instead, and a command on the cloud computer in full. The address is judged as written: the
+  app doesn't look up what a name resolves to, and doesn't stop the server redirecting the call to another address.
+- What the phone is shown is the whole action, never cut short and as it reads: one longer than 600 characters,
+  holding ```` ``` ```` or any character other than plain ASCII letters, digits, punctuation, spaces, tabs and line
+  breaks, or with more than 20 line breaks or a run of more than 40 spaces, gets no code, and its notice says to
+  approve it in the app. The app on this PC checks the same rule again before it lets a phone's answer run anything
+  here.
+- Commands and file edits on this PC, only with the box on this PC: a second switch, **Also approve commands and file
+  edits on this PC** (shown only while the box runs on this PC, usable only with the first one on, off until you turn
+  it on), lets the phone allow once or refuse these, and nothing else:
+  - one of these commands, alone, with only these flags and with paths inside the bot's folder (no `..`, no folder or
+    name starting with a dot, no drive or full path):
+    - bash: `ls` (`-l -a -la -al -1 -h`), `cat`, `head` and `tail` (`-n N` or `-N`), `wc` (`-l -w -c`),
+      `mkdir` (`-p`), and `cp` of one file;
+    - PowerShell: `Get-ChildItem`, `ls`, `dir`, `gci` (`-Force -Name -File -Directory`), `Get-Content`,
+      `cat`, `gc`, `type` (`-TotalCount N -Tail N -Raw`), `Test-Path`, `Select-String` or `sls` (`-Pattern` with
+      one quoted text, `-Path` and `-SimpleMatch`, which it must have, and `-CaseSensitive`), `New-Item -ItemType
+      Directory` with one folder, and `Copy-Item`, `cp`, `copy`, `cpi` of one file;
+    - a listing shows one folder, never the folders inside it; a folder made is never named `objects`, `refs` or
+      `hooks`; and a file is copied only where a write may go;
+  - a write or an edit of a document or a note in the bot's folder: a file whose name ends in `.md`, `.txt`, `.csv`,
+    `.tsv` or `.log`, but not `CMakeLists.txt`, not a `.txt` file with `requirements` or `constraints` in its name or in
+    a folder of that name, and not a `.md` file a coding agent reads as its instructions: one whose name before its
+    first dot is, in any case, `agent`, `agents`, `claude`, `gemini`, `qwen`, `warp`, `crush`, `conventions`,
+    `copilot-instructions` or `cursorrules` (such as `CLAUDE.md` or `AGENTS.override.md`); with no folder or name
+    starting with a dot, not a device name such as `CON`, and not a file with a second name (a hard link). The phone
+    sees the file's path, not what is written. A note that another file pulls in, for example by an import line in an
+    agent's instruction file, isn't covered: the phone may still be offered a write to it.
+
+  The command runs in the bot's folder or a folder in it (shown before the command, as `in docs: …`), never in the
+  background: one still running at its timeout is stopped, not left running. A folder that is a link or junction out
+  of the bot's folder is followed before every check. The daemon checks the request again when the answer comes and
+  refuses it if it no longer qualifies. The check and the run are separate moments, so another program on the PC
+  changing a file or a folder between them isn't covered. The phone is shown the same text as the card in the app,
+  from the PC's daemon, in full under the rule above. The daemon runs it only if the app on this PC confirms that a
+  phone allowed exactly that request, shown that text, while the same box process it started runs on this PC; a
+  remote box can't get that, so with a remote box a phone still can't approve anything on your PC. Turning the second
+  switch off kills its codes, as do the events below.
+- What stays on the PC: everything else on your PC (every command and file write not described above, the agent
+  browser, screenshots, the clipboard, Always allow), every PC request with a remote box, vault fills, tools of MCP
+  servers the box starts as programs (plugin servers included: with the box on this PC they run on it), MCP servers
+  at a local address or over plain `http://`, Claude Code's own prompts, requests rated high risk, and requests in a
+  task thread, a group chat or from a subagent. A turn started in the app (an automation's **Run now** included) sends
+  the phone nothing, so no code either.
+- A code is four random digits, made for one request and one chat, never logged or saved. It stops working once it
+  is used, when the request is answered in the app or its turn ends, when the switch is turned off, the phone is
+  removed, WhatsApp is unlinked or reset, or after 10 minutes; a reply with it is then told the request is no longer
+  waiting. Three wrong codes from one chat close the requests its codes were for to every phone (the app still
+  answers them); that chat is told, and so, once, is each other chat that held a code for them. A reply sent more
+  than 10 minutes before WhatsApp reconnected never answers. A photo's or a file's caption that is such a reply
+  answers as the reply would; a voice note is never read for a code. A bot's message that reads as such a reply is
+  never sent to a phone.
+- The risk: with the switch on, whoever holds that unlocked phone or takes over that WhatsApp account can approve
+  those actions; with the second switch on too, that includes running commands on this PC. With your own number,
+  every device linked to that WhatsApp account (WhatsApp Web, the desktop app, a tablet) can answer too. Turn it on
+  only for a phone you keep locked.
 
 **What is read and kept**:
 - Like WhatsApp Web, the linked device receives every message to the linked account, groups included. Only messages
@@ -928,18 +997,142 @@ permission has one of these modes:
 
 | Mode | Behavior |
 | --- | --- |
-| `guarded` (default for shell and files) | Runs read-only commands, plus reads and writes inside the agent's own workspace; asks for everything else, including reads elsewhere |
+| `guarded` (default for shell and files) | Runs the plain reads listed under **Commands**, plus file reads and writes inside the agent's own workspace; asks for everything else, including reads elsewhere |
 | `trusted` | Never asks, except for dangerous commands |
 | `ask_always` | Asks every time unless a remembered decision covers the action |
 | `blocked` | Refuses |
 
+"Inside the workspace" means inside it once links are followed: a path that leads out through a symbolic link, a
+junction or an 8.3 short name asks like any path outside it, and so does one that can't be followed (a link that
+leads nowhere or round in a loop, a folder that can't be read). A remembered "always allow" for a folder covers
+only what is really inside that folder; a remembered "never" covers what is inside it as written or once links are
+followed. A write to a file that has a second hard link asks, since that file may also be one elsewhere; a read of
+such a file is left as it is and runs without asking when it is in the workspace. A search in the workspace skips a
+link that leads out of it.
+
 **Commands**
 
-Shell commands are parsed (tree-sitter-bash, or a PowerShell splitter) and rated `read-only`, `mutating`, `unknown`
-or `dangerous`:
+Shell commands are parsed (tree-sitter-bash, or a PowerShell splitter) and rated `read-only`, `mutating` or
+`dangerous`:
+- **What runs without asking** under `guarded` is a short list of plain reads inside the agent's workspace, and git
+  in an ordinary repository (below). **Everything else asks.** A command is read-only only when the classifier finds
+  nothing in it that runs or writes *and* it passes a read gate (`local-exec/read-gate.ts`), one table both shells
+  use:
+  - the text is printable ASCII, line breaks and tabs only, without `` ` `` `#` `$` `( )` `{ }` `< >` `!` `@`, a
+    lone `&` or a line continued with a backslash (and, in bash, no backslash at all); `~` and `^` only in git's
+    revision words (`HEAD~1`, `main^`), `%` only in bash `date`'s `+FORMAT` and `[ ]` only in bash `jq`'s quoted
+    filter; each word is plain or one whole quoted literal;
+  - simple commands joined only by `|`, `&&`, `;` or a line break, with no redirection, assignment or subshell. In
+    bash a leading `LC_*`, `LANG`, `TZ`, `NO_COLOR`, `FORCE_COLOR`, `COLUMNS` or `LINES` with a plain, unquoted
+    value that names no path (no `/` or `\`, not starting with a dot, so `TZ=Europe/London` asks) is rated as the
+    command it prefixes (`LC_ALL=C sort f` is a read), and when such a line asks no "always" is offered for it;
+    any other assignment, or one alone, asks;
+  - in PowerShell a pipeline is checked as a whole: only its first stage may name a path, and the stages after it
+    may only be `Select-Object`, `Sort-Object`, `Measure-Object`, `Format-Table`, `Format-List` or a simple
+    `Where-Object` (and their aliases), or `Select-String` with a pattern and no path (`-Pattern foo`, or just `foo`)
+    after `Get-Content` of a checked file. In bash no program on the list reads file names from what is piped into
+    it;
+  - each program by its exact name (no path), with only the flags its entry lists, written in full;
+  - each path relative, without `..`, a leading `-` or a `:`, a `*` or `?` only after a folder (`src/*.ts`, where
+    no match may be a credential file or a link out), inside the workspace once links are followed and not a
+    credential store; with no path, the command must run in the workspace.
+
+  The bash programs are `ls`, `cat`, `head`, `tail` (not `-f`), `wc`, `grep`, `rg` (not `--pre`, `--hostname-bin`,
+  `--search-zip`, `-f` or `--ignore-file`), `find` (only `-name`, `-iname`, `-type`, `-maxdepth`, `-mindepth`,
+  `-path`, `-size`, `-mtime`, `-newer`, `-print`), `sort` (not `-o`, `-T`, `--compress-program`, `--files0-from`),
+  `uniq` of one file, `cut`, `tr`, `diff` of two files that are there as regular files (not folders or links),
+  `stat`, `du`, `file`, `tree` (not `-o`), `basename`, `dirname`, `realpath`, `pwd`, `echo` and `printf` (not
+  `-v`), `true`, `date` (not `-s`; one `+FORMAT` of letters, digits, `%` and `: ._/-`), `whoami`, `hostname`
+  alone, `uname`, `which`, `sed` only as `sed -n Np` or `sed -n N,Mp` of one file, and `jq` only with `-r`, `-c`
+  or `-S` and a filter that picks fields and indexes (`.`, `.name`, `.a.b`, `.[0]`, `.a[1].b`) of one file.
+  `grep -r` and `rg` search every file in the folders they are given (or the current one when given none), and
+  `Select-String` does in a folder it is given, so the walk is made first and the command asks if it finds a
+  credential file's name, a link or junction, more than 5,000 entries or a folder more than 12 levels down; `.git`
+  and `node_modules` are named but not entered. `-Filter` takes only `*.ext` or a plain name. The PowerShell
+  commands are `Get-ChildItem` (not `-Recurse`), `Get-Content` (not `-Wait`), `Select-String`, `Test-Path`,
+  `Get-Item`, `Get-Location`, `Get-Date` alone, `Measure-Object`, `Select-Object` (`-First`, `-Last`, `-Property`),
+  `Sort-Object` (`-Property`, `-Descending`), `Format-Table`, `Format-List`, `Write-Output`, `Resolve-Path`,
+  `Split-Path`, `Join-Path`, `Where-Object <property> -eq|-ne|-gt|-lt|-like|-match <literal>`, and their usual
+  aliases, plus `ipconfig` alone or with `/all`, `whoami` alone and `hostname` alone.
+  git (either shell) reads with `status`, `log`, `diff`, `show`, `branch` listing, `rev-parse`, `ls-files`,
+  `blame`, `describe`, `shortlog -sn`, `tag` listing, `remote -v`, `remote show -n` and `stash list`, each with
+  its own short list of flags and only `--no-pager` before the subcommand; a revision may end in `~N` and `^N`
+  steps of up to three digits. Other `sed` and `jq`, `awk`, `yq`, `xxd`, `less`, `more`, `man`, `env`, `xargs`,
+  `tee`, `test`, `fd`, the package managers (`npm ls` included), `Get-ChildItem -Recurse`, `grep -R`,
+  `Get-Clipboard` and the network lookups (`ping`, `nslookup`, `dig`, `host`) aren't on the list, so they ask.
+  Reads are checked when the call is planned: a file that changes between the check and the run isn't covered.
+- Never read-only besides: a program named by its path (`./ls`), a variable assignment (`X=1 cmd`, or `PATH=…`
+  alone), a command run through a wrapper (`nice`, `timeout`, `command` and the like, rated as the command inside);
+  on PowerShell a script block, a .NET or method call, `New-Object`, a subexpression, the call operator `&`,
+  dot-sourcing and `ForEach-Object`. What is inside braces and parentheses, and the value of an assignment, is rated
+  as a command too. A PowerShell command with a backtick, a `#` or a character outside ASCII is never trusted as
+  split: it is at least mutating, never offered to a phone, and no "always" is offered for it. Nor is one offered
+  for a command that doesn't start with a plain program name (`$r = …`, `(…)`, `& …`, a quote) or that runs more
+  than one program.
+- The programs this list trusts are the ones on your PATH, and your own shell settings stay trusted: the list
+  checks what a command asks a program to do, not which program answers to the name.
+- A git command rated read-only also needs a repository that can't make git run a program, since git takes settings
+  from the repository it finds and the agent can write them (`core.fsmonitor`, `core.pager`, diff and filter
+  drivers, hooks, aliases, includes, a submodule's own config). Otherwise it is rated mutating, and the card says
+  the repository's own git settings could run a program, read from elsewhere or print a secret. Before any git
+  process starts, the daemon finds the repository itself, as git would: from the folder the command runs in up to
+  the filesystem's root, as written and once links are followed. A `.git` file's `gitdir:` line and a `commondir`
+  file are read without git, and a network path in them (`\\host\…`, `//host/…`) is never opened. The rating
+  stands only when:
+  - there is no `.git` anywhere up to the root, or the repository's git folder, shared git folder and top folder
+    are all inside the agent's workspace, as written and once links are followed; a `.git` in any folder above
+    the workspace asks, as does a git folder itself (a `.git` folder, or a folder with a `HEAD` file and an
+    `objects`, `refs` or `commondir` entry). With no repository the check starts no git process and the command
+    keeps its rating, except `git diff`, `show` and `blame`: there git compares the paths it is given as files and
+    folders (`git diff . dirA` prints them), so they ask;
+  - `.git`, `commondir`, `config` and `config.worktree` are plain files or folders, not links;
+  - its config (and `config.worktree` when worktree config is on) sets only what `git init` and `git clone`
+    write, who commits, and two values other tools leave (`branch.*.vscode-merge-base`,
+    `lfs.repositoryformatversion`), with no include and nothing the daemon's reader doesn't fully understand;
+  - its hooks folder holds only `*.sample` files;
+  - it has no `.gitmodules`, no `modules` folder and no gitlink;
+  - it borrows no objects (`objects/info/alternates` or `http-alternates`), its objects folder is inside the
+    workspace, and the app's environment sets neither `GIT_ALTERNATE_OBJECT_DIRECTORIES` nor `GIT_OBJECT_DIRECTORY`;
+  - no folder at its top, or on the way down to where the command runs, is a repository of its own;
+  - only then is `git rev-parse` run (it runs nothing from the repository's config), and its answer must name the
+    repository the daemon found;
+  - for `git show`, `git diff` and `git blame`, which print files' contents, the repository has never tracked a
+    file with a credential store's name, now (`git ls-files`) or in any commit reachable from a ref or the reflog
+    (`git log --all --reflog`), so a `.env` committed and later removed, or reset away, still asks.
+
+  A write or edit into a `.git` folder always asks under `guarded`, and no folder grant covers it. A
+  `.gitattributes` file can name a diff or filter driver, but a driver runs a program only if config defines it.
+  Your global and system git config stay trusted, so a `.gitattributes` in the workspace that names a filter your
+  global config defines (Git LFS, for example) still runs that filter. A git command that runs as read-only is
+  started without the variables that name another repository, config or program (`GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_CONFIG_*`, `GIT_EXTERNAL_DIFF`, `GIT_SSH*`, `GIT_ASKPASS`, `GIT_EDITOR` and the like), with optional locks
+  off (so `git status` doesn't write the index) and no pager or password prompt. `git remote show` is read-only
+  only with `-n`, since without it git asks the remote. The check is made when the call is planned, and the check
+  and the run are separate moments: a change to the repository between them isn't covered.
 - `rm -rf`, privilege escalation, force-push and similar are **dangerous**. They always ask and can never be remembered.
+  A recursive delete (`rm -r`, `Remove-Item -Recurse` or any abbreviation PowerShell accepts, such as `-Rec`) is
+  dangerous with or without `-f` or `-Force`: commands here run without a terminal, so nothing prompts before each
+  file. So is a delete of `/`, `~` or a drive root.
 - Anything that mentions a credential store (`.ssh`, `.aws`, `.gnupg`, browser login data, `.env`, key files) is also **dangerous**, whether it's a command or a file read.
-- Pipes into interpreters are **unknown**.
+  The file names count in any case, alone or at the end of a path, and in a command also after `;`, `|`, `&`, `=`,
+  a parenthesis or a quote, and with empty quotes, backslash or backtick escapes or trailing dots taken out
+  (`.e''nv`, `.e\nv`, `.env.`). `*.key`, `*.jks`, `*.keystore` and `*.tfvars` count only as a file name with a name
+  before the dot (so `jq .key` doesn't). `jq`'s filter is a field name, not a file, when it comes right after `jq`
+  and nothing but `-r`, `-c` or `-S` and picks fields and indexes (`jq .pgpass data.json` doesn't count, though
+  `.env` there still does; `jq -f .pgpass x` does). `credentials` alone counts only under a folder or as a file a
+  command reads (`cat credentials`); a folder search and git's history check see a top-level one as `/credentials`.
+  The names are: private keys (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `*.key`, `*.pem`, `*.p12`,
+  `*.pfx`, `*.jks`, `*.keystore`), password stores (`*.kdbx`, `.netrc`, `_netrc`, `.pgpass`, `.htpasswd`,
+  `wallet.dat`), cloud credentials (`credentials`, `credentials.json`, `client_secret*.json`,
+  `service-account*.json`, `*serviceaccount*.json`, `kubeconfig`, `kubeconfig.yaml`, `.dockercfg`,
+  `.docker/config.json`), Terraform state and variables (`terraform.tfstate`, `terraform.tfstate.backup`, `*.tfvars`,
+  `*.tfvars.json`) and secret files (`secrets.yaml`, `secrets.yml`, `secrets.json`, `secret.yaml`, `secret.yml`,
+  `secret.json`). A read through a link is rated by where the link leads too. Certificates (`.crt`, `.cer`) aren't
+  on the list; an `id_rsa.pub` and the like still count, as they did before.
+- A command the classifier can't rate (a pipe into an interpreter, `Invoke-Expression`) is **mutating**: it asks.
+- On Windows, a write to an NTFS stream (`notes.md:s1`) is dangerous, so it always asks; a path with a stream is
+  judged by the file before the `:` for links. A write `guarded` let through is checked again just before it
+  writes, and fails if the path has since come to lead out of the workspace or gained a second hard link.
 
 **The agent browser**
 - Reading runs without asking (`browser`): opening pages, snapshots, screenshots, scrolling, going back, tabs. So do
@@ -1055,7 +1248,7 @@ or `dangerous`:
 **Where things run and what leaves the machine**
 - The daemon only dials out: to the box host on `127.0.0.1` with a per-launch bearer token, or to your remote box over HTTPS with its token.
 - Each agent works in its own folder under `<userData>/box/workspaces/<agentId>`, or `/home/user/agents/<agentId>` on the cloud computer. The daemon picks the folder from the agent id itself, so a remote box can't widen it.
-- An approval relayed by the box counts only if you gave it in the app on this PC, to the card the daemon issued for exactly that call; the card shows the daemon's own description. A remote box can ask, but can't approve or reword.
+- An approval relayed by the box counts only if you gave it in the app on this PC, to the card the daemon issued for exactly that call; the card shows the daemon's own description. The one exception: with the box this app started on this PC, a paired phone with both approval switches on can allow once a command (not high risk or unrated) or a write in the agent's folder, and the app checks that its own box process asked, for that card, with the daemon's own text. A remote box can ask, but can't approve or reword, from the app or a phone.
 - Everything stays on this computer except requests to the model providers you connect, the MCP servers you add (and
   their sign-in servers) and, for cloud agents, the E2B sandbox. With a remote box, the box's data, the keys you
   connect and MCP sign-ins live on your server instead. The installed app also asks GitHub for this repository's

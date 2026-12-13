@@ -757,6 +757,16 @@ export const gatewayEdge = defineEdge("gateway", {
     /** Removes every owner with this number. */
     removePhoneOwner: method<null>().args(z.object({ number: z.string().min(5).max(20) })),
     /**
+     * Whether the phone with this number may answer the bots' approval requests a phone may answer
+     * (box/phone-approvals.ts) with the code its notice carries. Only this and Settings → Reach change it.
+     */
+    changePhoneApprovals: method<null>().args(z.object({ number: z.string().min(5).max(20), allowed: z.boolean() })),
+    /**
+     * Whether that phone may also approve commands and file edits on this PC (with the first switch on;
+     * shared/phone-pc-approvals.ts). Refused by a box that isn't on this PC. Only this and Settings → Reach change it.
+     */
+    changePhonePcApprovals: method<null>().args(z.object({ number: z.string().min(5).max(20), allowed: z.boolean() })),
+    /**
      * Starts the phone channel over: stops the worker, deletes the saved session, owners and mode, and
      * leaves it off with no owners. Works in any state, and is the only way out when the saved pairing can't be
      * opened on this PC. (No logout on WhatsApp's side: the phone may list the device until it is removed there.)
@@ -1001,10 +1011,15 @@ const vaultFillArgs = z.object({
 export const localHostEdge = defineEdge("local-host", {
   methods: {
     gatewayAddress: method<GatewayConnectionInfo>().noArgs,
-    /** An approval card is about to be shown for this request id, with this content. */
-    offerToolApproval: method<void>().args(z.object({ requestId, ask: permissionAsk })),
+    /**
+     * An approval card is about to be shown for this request id, with this content. `phoneApprovable`: the
+     * daemon offers it to paired phones (shared/phone-pc-approvals.ts, and a write inside the agent's workspace).
+     */
+    offerToolApproval: method<void>().args(z.object({ requestId, ask: permissionAsk, phoneApprovable: z.boolean().optional() })),
     /** The user's answer to that card on this PC (once), or null if they gave none. */
     takeToolApproval: method<"allow-once" | "always" | "never" | null>().args(z.object({ requestId })),
+    /** A paired phone's allow-once the box relays, with what it says the phone was shown: main grants it once, or not (main/tool-approvals.ts). */
+    takePhoneToolApproval: method<"allow-once" | null>().args(z.object({ requestId, shown: z.string().max(100_000) })),
     toolPermissionModes: method<Record<string, ToolPermission>>().noArgs,
     rememberGrant: method<void>().args(z.object({ toolId: z.string().min(1), scope: z.string().max(2000) })),
     listStandingGrants: method<Array<{ toolId: string; scope: string }>>().noArgs,

@@ -319,3 +319,17 @@ async function until(predicate: () => Promise<boolean>, timeoutMs = 5_000): Prom
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+test("an automation's run is fired with its trigger: \"schedule\" when due, \"manual\" from Run now", () => {
+  const dir = mkdtempSync(join(tmpdir(), "wisp-scheduler-"));
+  dirs.push(dir);
+  const store = new BoxStore(dir);
+  stores.push(store);
+  const automation = buildAutomation("a1", { name: "Briefing", prompt: "Brief me.", trigger: { type: "cron", schedule: DAILY } });
+  store.putAutomation({ ...automation, nextRunAt: DAY1_0900 });
+  const triggers: unknown[] = [];
+  const scheduler = new Scheduler(store, (_automation, _settled, trigger) => (triggers.push(trigger), true), () => undefined, null, () => DAY1_0900 + 1_000, () => true);
+  scheduler.tick();
+  assert.equal(scheduler.runNow(automation.id), true);
+  assert.deepEqual(triggers, ["schedule", "manual"]);
+});

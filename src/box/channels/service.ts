@@ -7,7 +7,9 @@
 // The host gives it the harness and the store only as objects holding the
 // methods the router's RouterDeps names (routerHarness and routerStore in
 // host.ts), so no channel code holds either or can reach anything else of
-// them (an approval's answer above all) at run time.
+// them at run time. A permission request is settled from a phone only through
+// routerApprovals in host.ts: one allow-once or one refusal, which the harness
+// checks again against box/phone-approvals.ts.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -51,8 +53,10 @@ export interface PhoneChannelsDeps {
   attachmentsDir: string;
   /** The store's three methods the router reads (routerStore in host.ts). */
   store: RouterDeps["store"];
-  /** The harness's six methods the router calls (routerHarness in host.ts). */
+  /** The harness's seven methods the router calls (routerHarness in host.ts). */
   harness: RouterDeps["harness"];
+  /** What the router may do about a permission request (routerApprovals in host.ts). */
+  approvals: RouterDeps["approvals"];
   /** A bot's skill commands, each with its leading "/". */
   skillCommands: RouterDeps["skillCommands"];
   /** Whether a bot's main chat is being summarised. */
@@ -60,6 +64,8 @@ export interface PhoneChannelsDeps {
   /** Starts the WhatsApp worker; called only when linking or when a saved session exists. */
   spawnWorker(): WorkerHandle;
   transcribe: RouterDeps["transcribe"];
+  /** The box runs on this PC (not a server): only then can a phone approve commands and file edits on it. */
+  onThisPc?: boolean;
   /** The channels state changed: the host broadcasts it. */
   changed(state: ChannelsState): void;
   /** Never given a QR string, a pairing code, a chat id or a number. */
@@ -184,6 +190,7 @@ export class PhoneChannels {
     const routerDeps: RouterDeps = {
       store: this.deps.store,
       harness: this.deps.harness,
+      approvals: this.deps.approvals,
       owners,
       adapters: [adapter],
       skillCommands: this.deps.skillCommands,
@@ -202,12 +209,14 @@ export class PhoneChannels {
   }
 
   state(): ChannelsState {
-    const off = (status: ChannelStatus): ChannelsState => ({ whatsapp: { ...status, mode: this.mode }, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
+    const onThisPc = this.deps.onThisPc === true;
+    const off = (status: ChannelStatus): ChannelsState => ({ whatsapp: { ...status, mode: this.mode }, onThisPc, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
     if (this.failure != null) return off({ state: "error", detail: this.failure, reason: "unreadable" });
     const built = this.built;
     if (built == null) return off({ state: "off" });
     return {
       whatsapp: { ...built.adapter.status(), mode: this.mode },
+      onThisPc,
       owners: built.owners.list(),
       pairing: built.owners.pairing(),
       ignored: built.owners.ignored(),
@@ -266,7 +275,10 @@ export class PhoneChannels {
 
   /** Logs the device out when it is linked; while it is still pairing, stops the worker without logging out. */
   async unlink(): Promise<void> {
-    await this.ready().adapter.unlink();
+    const { adapter, router } = this.ready();
+    // No code a phone was sent answers anything once the link is going.
+    router.forgetCodes();
+    await adapter.unlink();
     this.changed();
   }
 
@@ -284,6 +296,30 @@ export class PhoneChannels {
     const { owners, router } = this.ready();
     owners.remove(number);
     router.ownersChanged();
+    this.changed();
+  }
+
+  /**
+   * Whether every owner with this number may answer approvals from their phone; turned off, no code their
+   * chats were sent answers anything. Refused (404) for a number no owner has.
+   */
+  changeApprovals(number: string, allowed: boolean): void {
+    const { owners, router } = this.ready();
+    if (!owners.setApprovals(number, allowed)) throw new CommandError(404, "No paired phone has that number.", "channels/no-owner");
+    router.approvalsChanged();
+    this.changed();
+  }
+
+  /**
+   * Whether every owner with this number may also approve commands and file edits on this PC (it counts
+   * only with approvals from the phone on); turned off, no code for such a request their chats were sent
+   * answers anything. Refused (409) on a box that isn't on this PC, and (404) for a number no owner has.
+   */
+  changePcApprovals(number: string, allowed: boolean): void {
+    const { owners, router } = this.ready();
+    if (this.deps.onThisPc !== true) throw new CommandError(409, "Only the box on this PC can let a phone approve commands and file edits on it.", "channels/not-on-this-pc");
+    if (!owners.setPcApprovals(number, allowed)) throw new CommandError(404, "No paired phone has that number.", "channels/no-owner");
+    router.approvalsChanged();
     this.changed();
   }
 

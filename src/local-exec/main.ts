@@ -28,11 +28,12 @@ import type { BackgroundShellStatus } from "../shared/background-shell";
 import { createPortPeer, mainPort, type MessagePortMainLike } from "../shared/rpc/transports";
 import { createEdgeClient } from "../shared/rpc/runtime";
 import { localHostEdge } from "../shared/edges";
-import { type LocalExecRequest, type LocalMachine, readSse, type ToolResult } from "../shared/gateway-protocol";
+import { type LocalExecRequest, type LocalMachine, type PermissionAsk, readSse, type ToolResult } from "../shared/gateway-protocol";
 import type { ToolPermission } from "../shared/model";
-import { IssuedApprovals } from "./approvals";
+import { approvalNow, IssuedApprovals } from "./approvals";
 import { BackgroundShells } from "./background";
 import { evaluate, type Grant, grantRecipient } from "./policy";
+import { writesInside } from "./real-paths";
 import { LOCAL_TOOLS, type ToolContext } from "./tools";
 import { agentWorkspace } from "./workspace";
 
@@ -72,7 +73,10 @@ function start(boot: Bootstrap, hostPort: MessagePortMainLike): void {
   let stopped = false;
   let streamAbort: AbortController | null = null;
 
-  const approvals = new IssuedApprovals((requestId) => host.takeToolApproval({ requestId }));
+  const approvals = new IssuedApprovals(
+    (requestId) => host.takeToolApproval({ requestId }),
+    (requestId, shown) => host.takePhoneToolApproval({ requestId, shown }),
+  );
 
   const post = async (connection: { baseUrl: string; token: string }, path: string, body: unknown) => {
     const response = await fetch(`${connection.baseUrl}${path}`, {
@@ -162,10 +166,23 @@ function start(boot: Bootstrap, hostPort: MessagePortMainLike): void {
       // A resend with the user's answer to the call's question carries the approval it ran on: once, for
       // the same call on the same subject (approvals.ts). Otherwise it has none, and the policy decides again.
       const resumed = request.answer != null && approvals.resume(request, subject);
-      const approval = request.answer == null || resumed ? request.approval : null;
-      const changed = !resumed && approval?.requestId != null && approvals.changed(approval.requestId, subject);
-      const approved = resumed || (approval != null && (await approvals.confirm({ ...request, approval }, subject)));
+      // The card's text and whether a phone may be offered it, from the plan as it is now: a phone's answer
+      // counts only if the call would still be offered when it comes.
+      const askFor = (p: NonNullable<typeof plan>): PermissionAsk => ({
+        action: p.action,
+        target: p.target,
+        title: p.title,
+        ...(p.description != null ? { description: p.description } : {}),
+        machineLabel: machine.hostname,
+        toolId: permissionId,
+        risk: p.risk,
+        reasons: p.reasons.length > 0 ? p.reasons : ["changes something on this computer"],
+        standingGrant: recipient != null ? { kind: "offered" as const, recipient } : { kind: "unavailable" as const, reason: p.risk === "dangerous" ? "dangerous_command" : "compound_command" },
+      });
+      const { offeredNow, approval, approved, changed } = await approvalNow(approvals, request, plan, plan != null ? askFor(plan) : null, subject, cwd, resumed);
       if (approved && approval?.requestId != null) context.approvalId = approval.requestId;
+      // A command a phone allowed is stopped at its timeout rather than left running in the background (tools.ts).
+      if (approved && approval?.phone != null) context.phoneApproved = true;
 
       if (plan == null || verdict == null) {
         result = await run();
@@ -180,27 +197,20 @@ function start(boot: Bootstrap, hostPort: MessagePortMainLike): void {
       } else if (verdict.decision === "block") {
         result = { kind: "blocked", message: `This action is blocked by your settings for “${permissionId}”.` };
       } else if (verdict.decision === "ask" && approval == null) {
-        const ask = {
-          action: plan.action,
-          target: plan.target,
-          title: plan.title,
-          ...(plan.description != null ? { description: plan.description } : {}),
-          machineLabel: machine.hostname,
-          toolId: permissionId,
-          risk: plan.risk,
-          reasons: plan.reasons.length > 0 ? plan.reasons : ["changes something on this computer"],
-          standingGrant: recipient != null ? { kind: "offered" as const, recipient } : { kind: "unavailable" as const, reason: plan.risk === "dangerous" ? "dangerous_command" : "compound_command" },
-        };
+        const ask = askFor(plan);
         // The card is registered on this PC first, so its text and the user's answer don't depend on the box.
         const approvalId = randomUUID();
-        await host.offerToolApproval({ requestId: approvalId, ask });
+        const phoneApprovable = offeredNow;
+        await host.offerToolApproval({ requestId: approvalId, ask, phoneApprovable });
         approvals.issue(approvalId, request, subject);
-        result = { kind: "needs-approval", ask, approvalId };
+        result = { kind: "needs-approval", ask, approvalId, ...(phoneApprovable ? { phoneApprovable } : {}) };
       } else {
         if (approval?.resolution === "always" && recipient != null && !resumed) {
           await host.rememberGrant({ toolId: permissionId, scope: plan.scope });
           grants = [...grants, { toolId: permissionId, scope: plan.scope }];
         }
+        // A write let through without asking because it stays in the workspace is checked again as it writes (tools.ts).
+        if (approval == null && verdict.decision === "allow" && plan.paths.length > 0 && plan.paths.every((path) => writesInside(path, cwd))) context.unaskedWrite = true;
         result = await run();
         if (result.kind === "ask-user" && approved && approval?.requestId != null) approvals.carryOver(approval.requestId, request, subject);
       }

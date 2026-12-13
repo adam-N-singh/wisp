@@ -4245,6 +4245,13 @@ button.reply-quote:hover {
   margin: 0;
 }
 
+.reach-approvals {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 .reach-help {
   margin: 0;
   padding-left: 18px;

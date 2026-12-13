@@ -1,8 +1,8 @@
-// What Settings → Reach shows for a state of the phone channel, and what the automation editor puts
-// in a spec for where a result goes: plain functions, apart from the components, so unit tests
-// reach them.
-import type { ChannelsState, ChannelStatus } from "../../shared/channels";
-import type { ResultDelivery } from "../../shared/model";
+// What Settings → Reach shows for a state of the phone channel, what the automation editor puts
+// in a spec for where a result goes, and how a permission card says how it was settled (from a
+// phone too): plain functions, apart from the components, so unit tests reach them.
+import type { ChannelOwner, ChannelsState, ChannelStatus } from "../../shared/channels";
+import type { LocalToolPermissionAsk, ResultDelivery } from "../../shared/model";
 
 type WhatsApp = ChannelsState["whatsapp"];
 
@@ -22,6 +22,10 @@ export const RESET_QUESTION = "Reset the phone link? This forgets the linked Wha
 export const RESET_HINT = "Reset to start over.";
 export const REMOVE_QUESTION = "Remove this phone? It will stop reaching your bots.";
 export const PAIRING_CANCELLED = "Pairing was cancelled after too many wrong codes.";
+/** The per-phone switch for answering approvals from it, and the sentence under it. */
+export const APPROVALS_LABEL = "Approve from this phone";
+export const APPROVALS_SENTENCE =
+  "Lets this phone allow once or refuse a bot's request to use a tool of an app it reaches over the internet, or to act on the cloud computer, by replying with the code the request's message gives. Vault fills, high-risk actions, MCP servers run as programs and anything on this PC still need the PC.";
 /** Under the paired phones while WhatsApp is not linked. */
 export const LINK_FOR_PHONES = "Link WhatsApp to reach your bots from these phones.";
 export const QR_ALT = "WhatsApp linking code";
@@ -158,4 +162,21 @@ export function deliveryShown(stored: ResultDelivery | undefined, picked: Result
  */
 export function deliverField(shown: boolean, picked: ResultDelivery | null): { deliver?: ResultDelivery } {
   return shown && picked != null ? { deliver: picked } : {};
+}
+
+/** A settled permission card's status line; one answered from a paired phone says so. Empty while pending. */
+export function permissionStatusText(ask: Pick<LocalToolPermissionAsk, "status" | "answeredFrom">): string {
+  const text = { allowed: "Allowed once", always: "Always allowed", denied: "Denied", never: "Denied — won’t ask again", expired: "Expired", pending: "" }[ask.status];
+  return ask.answeredFrom != null && (ask.status === "allowed" || ask.status === "denied") ? `${text} from your phone (${ask.answeredFrom.label})` : text;
+}
+
+/** The second switch under a paired phone: shown only while the box runs on this PC. */
+export const PC_APPROVALS_LABEL = "Also approve commands and file edits on this PC";
+export const PC_APPROVALS_SENTENCE =
+  "Lets this phone also allow once or refuse a bot's command on this PC, unless it is high-risk or can't be rated, and a file it writes in the agent's own folder. Whoever has this phone unlocked, or its WhatsApp account, can then run commands on this PC. Only the box on this PC allows it.";
+
+/** Whether the second switch shows (the box runs on this PC) and can be changed (the first switch is on). */
+export function pcApprovalsSwitch(state: Pick<ChannelsState, "onThisPc">, owner: Pick<ChannelOwner, "approvals">): { shown: boolean; enabled: boolean } {
+  const shown = state.onThisPc === true;
+  return { shown, enabled: shown && owner.approvals === true };
 }

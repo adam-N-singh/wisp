@@ -18,7 +18,7 @@ import { DETAILS, PAIRING_TIMEOUT_MS, type WhatsAppLinked, type WorkerHandle } f
 import type { ToWorker } from "../../src/box/channels/whatsapp-linked/protocol";
 import { LOG_LINE_CHARS, outsideAsar, workerHandle, workerScriptPath } from "../../src/box/channels/worker-process";
 import type { ActivityPayload, Harness } from "../../src/box/harness";
-import { type BoxHost, routerHarness, routerStore, startBoxHost } from "../../src/box/host";
+import { type BoxHost, routerApprovals, routerHarness, routerStore, startBoxHost } from "../../src/box/host";
 import { CommandError } from "../../src/box/http";
 import { BoxStore } from "../../src/box/store";
 import type { ChannelsState } from "../../src/shared/channels";
@@ -34,10 +34,10 @@ function tempDir(): string {
   return dir;
 }
 
-const HARNESS_KEYS = ["compactNow", "interrupt", "isAwaiting", "isRunning", "startFresh", "submitPrompt"];
+const HARNESS_KEYS = ["appPromptInTurn", "compactNow", "interrupt", "isAwaiting", "isRunning", "startFresh", "submitPrompt"];
 const STORE_KEYS = ["entries", "getAgent", "rosterAgents"];
 
-/** A harness with the router's six methods and others it must never reach. */
+/** A harness with the router's seven methods and others it must never reach. */
 function fakeHarness(): Harness {
   const none = () => undefined;
   return {
@@ -45,6 +45,7 @@ function fakeHarness(): Harness {
     interrupt: none,
     isRunning: () => false,
     isAwaiting: () => false,
+    appPromptInTurn: () => false,
     startFresh: none,
     compactNow: none,
     isSummarising: () => false,
@@ -92,6 +93,7 @@ class FakeWorker implements WorkerHandle {
 
 type ServiceOptions = {
   createRouter?: (deps: RouterDeps) => ChannelRouter;
+  onThisPc?: boolean;
   setTimer?: (fn: () => void, ms: number) => () => void;
   remove?: (path: string) => void;
   writeFile?: (path: string, data: string) => void;
@@ -109,6 +111,7 @@ function service(dir: string, options: ServiceOptions = {}) {
     attachmentsDir: join(dir, "attachments"),
     store: routerStore(store),
     harness: routerHarness(fakeHarness()),
+    approvals: routerApprovals(fakeHarness()),
     skillCommands: () => [],
     summarising: () => false,
     spawnWorker: () => {
@@ -146,7 +149,8 @@ test("the router gets the harness and the store only as objects holding the meth
   const deps = given as RouterDeps;
   assert.deepEqual(Object.keys(deps.harness).sort(), HARNESS_KEYS);
   assert.deepEqual(Object.keys(deps.store).sort(), STORE_KEYS);
-  assert.ok(Object.isFrozen(deps.harness) && Object.isFrozen(deps.store));
+  assert.deepEqual(Object.keys(deps.approvals).sort(), ["answerPermission", "phoneAction"]);
+  assert.ok(Object.isFrozen(deps.harness) && Object.isFrozen(deps.store) && Object.isFrozen(deps.approvals));
   assert.equal((deps.harness as unknown as Record<string, unknown>).resolvePermission, undefined);
   // The helpers on their own give the same shapes.
   assert.deepEqual(Object.keys(routerHarness(fakeHarness())).sort(), HARNESS_KEYS);
@@ -155,12 +159,79 @@ test("the router gets the harness and the store only as objects holding the meth
   store.close();
 });
 
+test("approvals from the phone change only through changeApprovals: off until then, in the state, saved, a number no owner has refused, and the router told", async () => {
+  const dir = tempDir();
+  const key = randomBytes(32);
+  seedOwners(dir, key);
+  let told = 0;
+  const { channels, states } = service(dir, {
+    createRouter: (deps) => {
+      const router = new ChannelRouter(deps);
+      const approvalsChanged = router.approvalsChanged.bind(router);
+      router.approvalsChanged = () => (told++, approvalsChanged());
+      return router;
+    },
+  });
+  channels.start(key);
+  assert.deepEqual(channels.state().owners.map((owner) => owner.approvals), [false, false], "an owner saved before the setting existed reads as off");
+  const before = states.length;
+  channels.changeApprovals("15550002", true);
+  assert.equal(told, 1);
+  assert.ok(states.length > before, "the state went out");
+  assert.deepEqual(states.at(-1)!.owners.map((owner) => [owner.number, owner.approvals]), [["15550001", false], ["15550002", true]]);
+  assert.deepEqual(readSealed<{ owners: Array<{ number: string; approvals?: boolean }> }>(join(dir, "channels", "owners.json"), key)?.owners.map((owner) => owner.approvals === true), [false, true]);
+  assert.throws(() => channels.changeApprovals("15559999", true), (error: unknown) => error instanceof CommandError && error.status === 404);
+  channels.changeApprovals("15550002", false);
+  assert.equal(told, 2);
+  assert.equal(channels.state().owners[1].approvals, false);
+});
+
+test("approvals of commands and file edits on this PC change only through changePcApprovals, only on a box on this PC: off until then, in the state, saved, a number no owner has refused, and the router told", () => {
+  const dir = tempDir();
+  const key = randomBytes(32);
+  seedOwners(dir, key);
+  let told = 0;
+  const { channels, states } = service(dir, {
+    onThisPc: true,
+    createRouter: (deps) => {
+      const router = new ChannelRouter(deps);
+      const approvalsChanged = router.approvalsChanged.bind(router);
+      router.approvalsChanged = () => (told++, approvalsChanged());
+      return router;
+    },
+  });
+  channels.start(key);
+  assert.equal(channels.state().onThisPc, true);
+  assert.deepEqual(channels.state().owners.map((owner) => owner.pcApprovals), [false, false], "an owner saved before the setting existed reads as off");
+  channels.changeApprovals("15550002", true);
+  const before = states.length;
+  channels.changePcApprovals("15550002", true);
+  assert.equal(told, 2);
+  assert.ok(states.length > before, "the state went out");
+  assert.deepEqual(states.at(-1)!.owners.map((owner) => [owner.number, owner.pcApprovals]), [["15550001", false], ["15550002", true]]);
+  assert.deepEqual(readSealed<{ owners: Array<{ pcApprovals?: boolean }> }>(join(dir, "channels", "owners.json"), key)?.owners.map((owner) => owner.pcApprovals === true), [false, true]);
+  assert.throws(() => channels.changePcApprovals("15559999", true), (error: unknown) => error instanceof CommandError && error.status === 404);
+  channels.changeApprovals("15550002", false);
+  assert.equal(channels.state().owners[1].pcApprovals, false, "the first switch off turns it off");
+
+  // A box that isn't on this PC (a box server) refuses it and changes nothing.
+  const other = tempDir();
+  seedOwners(other, key);
+  const server = service(other).channels;
+  server.start(key);
+  assert.equal(server.state().onThisPc, false);
+  assert.throws(() => server.changePcApprovals("15550002", true), (error: unknown) => error instanceof CommandError && error.status === 409);
+  assert.deepEqual(server.state().owners.map((owner) => owner.pcApprovals), [false, false]);
+});
+
 test("before it is built the channel is off and every method that would change it refuses", () => {
   const { channels, workers } = service(tempDir());
-  assert.deepEqual(channels.state(), { whatsapp: { state: "off", mode: "dedicated" }, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
+  assert.deepEqual(channels.state(), { whatsapp: { state: "off", mode: "dedicated" }, onThisPc: false, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
   refused(() => channels.link("self"), /isn't ready/);
   refused(() => channels.startPairing(), /isn't ready/);
   refused(() => channels.removeOwner("15550001"), /isn't ready/);
+  refused(() => channels.changeApprovals("15550001", true), /isn't ready/);
+  refused(() => channels.changePcApprovals("15550001", true), /isn't ready/);
   assert.equal(workers.length, 0);
 });
 
@@ -509,7 +580,7 @@ test("the local box's worker runs without the model and cloud secrets of the box
   }
 });
 
-test("through the real box: a bot's question in its chat, and one in a task thread, reach a paired owner's phone", async () => {
+test("through the real box: a task thread's question reaches a paired owner's phone; one asked in the app, or in an automation run from Run now, doesn't", async () => {
   const model = await startScriptedModel((request) => {
     if (request.afterTools) return { text: "Done." };
     if (request.lastUser.includes("ask")) return { toolCalls: [{ id: `q${request.messages.length}`, name: "ask_user", args: { question: "Which one?", options: ["Red", "Blue"] } }] };
@@ -531,18 +602,63 @@ test("through the real box: a bot's question in its chat, and one in a task thre
   const reply = (await entries()).find((entry) => entry.kind === "message" && entry.role === "assistant" && entry.content === "Answer.")!;
   assert.deepEqual(sentTexts(workers[0]), [], "a PC's ordinary turn tells the phone nothing");
 
-  // The main session's question: the harness's emit tells the phone.
+  // A question in a turn started in the app: the user is there, so the phone hears nothing.
   await call("deliverMessage", { agentId: agent.id, prompt: "ask me", clientNonce: "n2" });
-  await until(() => sentTexts(workers[0]).length === 1, 5_000, "the chat's question on the phone");
-  assert.match(sentTexts(workers[0])[0], /Wisp asks: Which one\?/);
-  assert.doesNotMatch(sentTexts(workers[0])[0], /task thread/);
+  await until(async () => (await entries()).some((entry) => entry.kind === "send-message"), 5_000, "the app's question");
+  await settle(100);
+  assert.deepEqual(sentTexts(workers[0]), [], "a question asked in the app's turn isn't sent to the phone");
+  await call("deliverMessage", { agentId: agent.id, prompt: "Red", clientNonce: "n2b" });
+  await until(async () => (await entries()).filter((entry) => entry.kind === "message" && entry.role === "assistant" && entry.content === "Answer." && entry.isStreaming !== true).length === 2, 5_000, "the answer's reply");
+
+  // An automation's Run now is clicked in the app: its turn is the app's, and its question isn't sent to the phone
+  // either. (A scheduled run's question reaching the phone is tested on the router, channel-router.test.ts.)
+  const [automation] = await call<Array<{ id: string }>>("addAgentAutomation", { id: agent.id, spec: { name: "Check", prompt: "ask me again", trigger: { type: "cron", schedule: "0 9 * * *" } } });
+  await call("runAutomationNow", { id: agent.id, automationId: automation.id });
+  await until(async () => (await entries()).filter((entry) => entry.kind === "send-message").length === 2, 5_000, "Run now's question");
+  await settle(100);
+  assert.deepEqual(sentTexts(workers[0]), [], "a question in Run now's turn isn't sent to the phone");
+  await call("deliverMessage", { agentId: agent.id, prompt: "Blue", clientNonce: "n2c" });
+  await until(async () => (await entries()).filter((entry) => entry.kind === "message" && entry.role === "assistant" && entry.content === "Answer." && entry.isStreaming !== true).length === 3, 5_000, "Run now's reply");
 
   // A task thread's question: the Threads emit tells the phone, as a thread notice.
   const task = await call<{ sessionId: string }>("makeThreadFromMessage", { agentId: agent.id, entryId: reply.id });
   await call("deliverMessage", { agentId: agent.id, sessionId: task.sessionId, prompt: "ask in the thread", clientNonce: "n3" });
-  await until(() => sentTexts(workers[0]).length === 2, 5_000, "the thread's question on the phone");
-  assert.match(sentTexts(workers[0])[1], /Wisp asks:/);
-  assert.match(sentTexts(workers[0])[1], /This is in a task thread: answer it in the app\./);
+  await until(() => sentTexts(workers[0]).length === 1, 5_000, "the thread's question on the phone");
+  assert.match(sentTexts(workers[0])[0], /Wisp asks:/);
+  assert.match(sentTexts(workers[0])[0], /This is in a task thread: answer it in the app\./);
+});
+
+test("through the real box: changePhoneApprovals turns a phone's approvals on and off, and no message from the phone does", async () => {
+  const { box, dir, workers, call } = await bootHost();
+  writeSealed(join(dir, "channels", "owners.json"), null, { owners: [ALICE], chats: {}, ignored: 0 });
+  box.configure({ models: MOCK_MODELS, workspaceRoot: join(dir, "workspaces"), cloud: null });
+  await call("linkWhatsApp", { mode: "dedicated" });
+  workers[0].emit(OPEN);
+  await until(async () => (await call<ChannelsState>("channelsState")).whatsapp.state === "connected", 5_000, "the link");
+  const approvals = async () => (await call<ChannelsState>("channelsState")).owners.map((owner) => owner.approvals);
+  assert.deepEqual(await approvals(), [false]);
+  ["/approvals on", "/approve", "approve from this phone", "yes 1234"].forEach((text, i) =>
+    workers[0].emit({ type: "message", message: { chat: OWNER, sender: "15550001", fromMe: false, id: `A${i}`, timestampMs: Date.now(), text } }),
+  );
+  await until(() => sentTexts(workers[0]).length >= 3, 5_000, "the replies");
+  assert.deepEqual(await approvals(), [false], "no message turns them on");
+  await call("changePhoneApprovals", { number: "15550001", allowed: true });
+  assert.deepEqual(await approvals(), [true]);
+  await assert.rejects(call("changePhoneApprovals", { number: "15559999", allowed: true }), /404/);
+  await assert.rejects(call("changePhoneApprovals", { number: "15550001", allowed: "yes" }), /400/);
+  workers[0].emit({ type: "message", message: { chat: OWNER, sender: "15550001", fromMe: false, id: "A9", timestampMs: Date.now(), text: "/approvals off" } });
+  await settle(100);
+  assert.deepEqual(await approvals(), [true], "nor off");
+  await call("changePhoneApprovals", { number: "15550001", allowed: false });
+  assert.deepEqual(await approvals(), [false]);
+  // The second switch: the box the app starts on this PC takes it through the gateway only.
+  assert.equal((await call<ChannelsState>("channelsState")).onThisPc, true);
+  await call("changePhoneApprovals", { number: "15550001", allowed: true });
+  await call("changePhonePcApprovals", { number: "15550001", allowed: true });
+  assert.deepEqual((await call<ChannelsState>("channelsState")).owners.map((owner) => owner.pcApprovals), [true]);
+  await assert.rejects(call("changePhonePcApprovals", { number: "15550001", allowed: "yes" }), /400/);
+  await call("changePhonePcApprovals", { number: "15550001", allowed: false });
+  assert.deepEqual((await call<ChannelsState>("channelsState")).owners.map((owner) => owner.pcApprovals), [false]);
 });
 
 test("resetPhoneLink is the way out of a saved pairing this PC can't open: the channel is off and empty, and pairing and linking work again", async () => {
@@ -554,7 +670,7 @@ test("resetPhoneLink is the way out of a saved pairing this PC can't open: the c
   await assert.rejects(call("startPhonePairing"), /409/);
 
   assert.equal(await call("resetPhoneLink"), null);
-  assert.deepEqual(await call<ChannelsState>("channelsState"), { whatsapp: { state: "off", mode: "dedicated" }, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
+  assert.deepEqual(await call<ChannelsState>("channelsState"), { whatsapp: { state: "off", mode: "dedicated" }, onThisPc: true, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
   assert.equal(existsSync(join(dir, "channels", "owners.json")), false);
   assert.equal(existsSync(join(dir, "channels", "settings.json")), false);
   assert.match((await call<{ code: string }>("startPhonePairing")).code, /^\d{6}$/);
@@ -578,7 +694,7 @@ test("resetPhoneLink from a linked channel stops the worker without logging out 
   assert.equal(workers[0].exited, true, "the worker stopped");
   assert.equal(workers[0].received.some((message) => message.type === "logout"), false, "no logout on WhatsApp's side");
   const state = await call<ChannelsState>("channelsState");
-  assert.deepEqual(state, { whatsapp: { state: "off", mode: "dedicated" }, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
+  assert.deepEqual(state, { whatsapp: { state: "off", mode: "dedicated" }, onThisPc: true, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
   assert.equal(existsSync(join(dir, "channels", "whatsapp")), false);
   assert.equal(existsSync(join(dir, "channels", "owners.json")), false);
   assert.equal(existsSync(join(dir, "channels", "settings.json")), false);
@@ -988,7 +1104,7 @@ for (const [what, write] of badOwners(randomBytes(32))) {
     assert.equal(workers.length, 0);
 
     await channels.reset();
-    assert.deepEqual(channels.state(), { whatsapp: { state: "off", mode: "dedicated" }, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
+    assert.deepEqual(channels.state(), { whatsapp: { state: "off", mode: "dedicated" }, onThisPc: false, owners: [], pairing: null, ignored: 0, pairingCancelled: false });
     assert.equal(existsSync(ownersPath(dir)), false);
   });
 }
@@ -1099,4 +1215,30 @@ test("a reset whose deletion fails builds the channel again from what is left an
   assert.equal(state.whatsapp.mode, "dedicated");
   assert.deepEqual(state.owners.map((owner) => owner.number), ["15550001"], "what could not be deleted is what it shows");
   assert.match(channels.startPairing().code, /^\d{6}$/);
+});
+
+test("unlinking and resetting the link forget every approval code the router holds, before the worker stops", async () => {
+  const dir = tempDir();
+  const key = randomBytes(32);
+  seedOwners(dir, key);
+  /** Forgets heard while the newest worker still ran. */
+  let forgotWhileRunning = 0;
+  const { channels, workers } = service(dir, {
+    createRouter: (deps) => {
+      const router = new ChannelRouter(deps);
+      const forgetCodes = router.forgetCodes.bind(router);
+      router.forgetCodes = (channel) => {
+        if (workers.length > 0 && !workers.at(-1)!.killed) forgotWhileRunning++;
+        forgetCodes(channel);
+      };
+      return router;
+    },
+  });
+  channels.start(key);
+  channels.link("self");
+  await channels.unlink();
+  assert.equal(forgotWhileRunning, 1, "unlink");
+  channels.link("self");
+  await channels.reset();
+  assert.equal(forgotWhileRunning, 2, "reset");
 });

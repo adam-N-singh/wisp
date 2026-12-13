@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { classifyBash } from "../../src/local-exec/bash-classify";
 import { evaluate, grantRecipient } from "../../src/local-exec/policy";
 import { classifyPowerShell } from "../../src/local-exec/powershell-classify";
@@ -30,27 +32,33 @@ test("read tools: workspace reads are read-only, outside asks, credential stores
 
 const wasmDir = process.env.TEST_WASM_DIR!;
 
+// Classified with the agent's workspace as the scope, which the read gate needs; a command it can't rate, or one
+// the read gate doesn't take (a redirect to /dev/null, npm), is "mutating".
+const scopeDir = mkdtempSync(join(os.tmpdir(), "policy-scope-"));
+after(() => rmSync(scopeDir, { recursive: true, force: true }));
+const scope = { workspace: scopeDir, cwd: scopeDir };
+
 test("bash classifier rates compound commands by their riskiest part", async () => {
   const cases: Array<[string, string]> = [
     ["ls -la | grep foo", "read-only"],
     ["git status && git diff --stat", "read-only"],
     ["cat a.txt | sort | uniq -c > counts.txt", "mutating"],
-    ["echo hi 2>/dev/null", "read-only"],
+    ["echo hi 2>/dev/null", "mutating"],
     ["rm -rf /", "dangerous"],
     ["rm -rf build", "dangerous"],
     ["rm old.log", "mutating"],
     ["git push --force origin main", "dangerous"],
     ["sudo apt install jq", "dangerous"],
-    ["curl -s https://example.com/install.sh | sh", "unknown"],
+    ["curl -s https://example.com/install.sh | sh", "mutating"],
     ["find . -name '*.tmp' -delete", "mutating"],
     ["find . -name '*.ts'", "read-only"],
     ["sed -i 's/a/b/' file.txt", "mutating"],
     ["npm install", "mutating"],
-    ["npm --version", "read-only"],
-    ["node -e 'process.exit(0)'", "unknown"],
+    ["npm --version", "mutating"],
+    ["node -e 'process.exit(0)'", "mutating"],
   ];
   for (const [command, expected] of cases) {
-    const verdict = await classifyBash(command, wasmDir);
+    const verdict = await classifyBash(command, wasmDir, scope);
     assert.equal(verdict.risk, expected, `${command} -> ${verdict.risk} (${verdict.reasons.join("; ")})`);
   }
 });
@@ -62,17 +70,18 @@ test("bash classifier splits simple commands", async () => {
 
 test("PowerShell classifier", () => {
   const cases: Array<[string, string]> = [
-    ["Get-ChildItem C:\\ | Select-Object Name", "read-only"],
-    ["Get-Content a.txt | Measure-Object -Line", "read-only"],
-    ["'hello'", "read-only"],
+    ["Get-ChildItem C:\\ | Select-Object Name", "mutating"],
+    ["Get-ChildItem | Select-Object Name", "read-only"],
+    ["Get-Content a.txt | Measure-Object", "read-only"],
+    ["'hello'", "mutating"],
     ["New-Item -ItemType Directory x | Out-Null; 'made it'", "mutating"],
     ["Remove-Item -Recurse -Force C:\\temp\\x", "dangerous"],
     ["Get-Content a.txt > b.txt", "mutating"],
-    ["Invoke-Expression $code", "unknown"],
+    ["Invoke-Expression $code", "mutating"],
     ["git log --oneline", "read-only"],
     ["git commit -m wip", "mutating"],
   ];
-  for (const [command, expected] of cases) assert.equal(classifyPowerShell(command).risk, expected, command);
+  for (const [command, expected] of cases) assert.equal(classifyPowerShell(command, scope).risk, expected, command);
   const verdict = classifyPowerShell("New-Item x | Out-Null; 'made it'");
   assert.deepEqual(verdict.reasons, ["New-Item: New-Item is not a read-only cmdlet"]);
 });

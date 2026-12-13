@@ -79,10 +79,22 @@ export interface ChannelOwner {
   number: string;
   pairedAt: number;
   label: string;
+  /**
+   * The phone may answer the approval requests a phone may answer (box/phone-approvals.ts) with the code
+   * its notice carries. False until turned on in Settings → Reach; an owner saved before it existed is false.
+   */
+  approvals: boolean;
+  /**
+   * With `approvals` on, the phone may also approve commands and file edits on this PC (the box on this PC
+   * only: shared/phone-pc-approvals.ts). False until turned on in Settings → Reach; an owner saved before it existed is false.
+   */
+  pcApprovals: boolean;
 }
 
 export interface ChannelsState {
   whatsapp: ChannelStatus & { mode: "dedicated" | "self" };
+  /** The box runs on this PC (not a server): only then can a phone approve commands and file edits on it. */
+  onThisPc: boolean;
   owners: ChannelOwner[];
   pairing: { code: string; expiresAt: number } | null;
   ignored: number;

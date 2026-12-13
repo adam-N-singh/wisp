@@ -308,8 +308,11 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
 
   // What each model step used, by month (Settings → Usage).
   const usage = new UsageLog(join(options.dataDir, "usage"));
+  // The box process the app starts on this PC builds its phone channel at configure; a server, at start.
+  const onThisPc = (options.channels ?? "configure") === "configure";
   const harness: Harness = new Harness({
     store,
+    onThisPc,
     models: () => config?.models ?? null,
     resolveDeps,
     workspaceRoot,
@@ -406,6 +409,8 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
     attachmentsDir: resolve(attachmentsDir),
     store: routerStore(store),
     harness: routerHarness(harness),
+    approvals: routerApprovals(harness),
+    onThisPc,
     skillCommands: (agentId) => store.listSkills(agentId).map((skill) => `/${qualifiedSkillCommand(skill.name)}`),
     summarising: (agentId) => harness.isSummarising(agentId, MAIN_SESSION),
     spawnWorker: () => spawnWhatsAppWorker(workerEnv()),
@@ -422,10 +427,11 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
   const runFailure = (outcome: TurnOutcome): string | null => (outcome.outcome === "error" ? (outcome.error ?? "The run failed.") : null);
   const scheduler = new Scheduler(
     store,
-    (automation, settled) => {
+    (automation, settled, trigger) => {
       if (store.getAgent(automation.agentId) == null) return false;
       harness.recordAutomationEvent(automation, "ran");
-      return harness.submitPrompt(automation.agentId, { prompt: `[Automation “${automation.name}”] ${automation.prompt}`, attachmentPaths: [], attachmentNames: [], clientNonce: null, source: "automation" }, (outcome) => {
+      // Run now is clicked in the app: its turn is the app's, so the phone hears nothing of it but a result it is set to get.
+      return harness.submitPrompt(automation.agentId, { prompt: `[Automation “${automation.name}”] ${automation.prompt}`, attachmentPaths: [], attachmentNames: [], clientNonce: null, source: "automation", startedInApp: trigger === "manual" }, (outcome) => {
         settled(runFailure(outcome));
         // The run's own outcome object: the phone is told of each run once.
         channels.automationSettled(automation.agentId, automation.deliver, outcome);
@@ -1379,6 +1385,14 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
       channels.removeOwner(number);
       return null;
     },
+    changePhoneApprovals: ({ number, allowed }) => {
+      channels.changeApprovals(number, allowed);
+      return null;
+    },
+    changePhonePcApprovals: ({ number, allowed }) => {
+      channels.changePcApprovals(number, allowed);
+      return null;
+    },
     resetPhoneLink: async () => {
       await channels.reset();
       return null;
@@ -1709,15 +1723,29 @@ export async function startBoxHost(options: BoxHostOptions): Promise<BoxHost> {
   };
 }
 
-/** The harness as the phone channel's router may use it: these six methods, bound, and nothing else. */
+/** The harness as the phone channel's router may use it: these seven methods, bound, and nothing else. */
 export function routerHarness(harness: Harness): RouterDeps["harness"] {
   return Object.freeze({
     submitPrompt: harness.submitPrompt.bind(harness),
     interrupt: harness.interrupt.bind(harness),
     isRunning: harness.isRunning.bind(harness),
     isAwaiting: harness.isAwaiting.bind(harness),
+    appPromptInTurn: harness.appPromptInTurn.bind(harness),
     startFresh: harness.startFresh.bind(harness),
     compactNow: harness.compactNow.bind(harness),
+  });
+}
+
+/**
+ * What the phone channel's router may do about a permission request, bound here: ask whether a phone may
+ * answer it, and settle it with one allow-once or one refusal for a phone. The harness checks the request
+ * again (pending, an origin and ask phone-approvals.ts allows); nothing else of the router's call is passed.
+ */
+export function routerApprovals(harness: Harness): RouterDeps["approvals"] {
+  return Object.freeze({
+    phoneAction: ({ agentId, sessionId, requestId }: { agentId: string; sessionId: string; requestId: string }) => harness.phoneAction(String(agentId), String(sessionId), String(requestId)),
+    answerPermission: ({ agentId, sessionId, requestId, allow, phone }: Parameters<RouterDeps["approvals"]["answerPermission"]>[0]) =>
+      harness.answerPermissionFromPhone({ agentId: String(agentId), sessionId: String(sessionId), requestId: String(requestId), allow: allow === true, phone: { via: phone.via, number: String(phone.number), label: String(phone.label) } }),
   });
 }
 

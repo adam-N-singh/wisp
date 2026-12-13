@@ -3,13 +3,20 @@
 // …) are answered here. A message from anyone else is counted and otherwise
 // ignored, unless it is the pairing code: nothing about it is kept, logged or
 // answered. The router reaches the harness only through the methods listed in
-// RouterDeps; it can never answer an approval (a phone answers a bot's question
-// only by sending a message, which the harness takes as the answer).
+// RouterDeps (a phone answers a bot's question only by sending a message, which
+// the harness takes as the answer). It settles a permission request only through
+// `approvals`, for an owner who turned approvals from the phone on, when the
+// request is of a kind a phone may answer: the notice then carries a code made
+// for that request and chat, and only "yes <code>" or "no <code>" from that chat,
+// within PHONE_CODE_TTL_MS, allows the request once or refuses it. Codes live in
+// memory only and are never logged.
 //
 // Outbound, the phone is told how a turn it started ended (from the turn's own
-// outcome, never from the newest message), a bot's questions and approvals, and
-// the results of automations set to be delivered there. Nothing goes to a chat
-// that is not an owner's at the moment it is sent.
+// outcome, never from the newest message), the questions and approvals of a turn
+// its prompt is in or of one no one started in the app (an automation's, a task
+// thread's), and the results of automations set to be delivered there. A turn
+// started in the app with no phone's prompt in it sends no phone anything. Nothing
+// goes to a chat that is not an owner's at the moment it is sent.
 //
 // An owner's photo or document rides with the burst it arrived in, as the app
 // sends an attachment; a voice note is transcribed and sent as a voice memo, as
@@ -20,12 +27,13 @@
 // Inbound text is untrusted. Every path here catches its own failures, so a
 // message can neither throw out of inbound() nor leave a promise rejected, and
 // nothing the harness calls (a turn's end, its activity) or a timer runs throws.
+import { randomInt } from "node:crypto";
 import { rmdirSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { COMPACT_BUSY, compactInfo } from "../../shared/compact";
 import { type ChannelAdapter, type ChannelId, type ChannelStatus, type ChatRef, type InboundMessage, PHONE_COMMANDS } from "../../shared/channels";
-import { type AgentSummary, type LocalToolAction, MAIN_SESSION, type ResultDelivery, type SendMessageEntry, type VoiceMemo, type VoiceTranscription, type Widget } from "../../shared/model";
+import { type AgentSummary, type LocalToolAction, type LocalToolPermissionAsk, MAIN_SESSION, type ResultDelivery, type SendMessageEntry, type VoiceMemo, type VoiceTranscription, type Widget } from "../../shared/model";
 import type { ActivityPayload, Harness, TurnOutcome } from "../harness";
 import { CommandError } from "../http";
 import { commandNames, promptCommand } from "../skills";
@@ -33,6 +41,7 @@ import type { BoxStore } from "../store";
 import { VoiceError } from "../voice";
 import { chunkText, toWhatsAppText } from "./format";
 import type { Owners } from "./owners";
+import { STALE_MS } from "./whatsapp-linked/filters";
 
 /** How long the router waits for more of a burst before submitting it, and between the chunks of one reply. */
 export const DEBOUNCE_MS = 500;
@@ -64,6 +73,29 @@ export const transcribeFailed = (reason: string) => `I couldn't transcribe that 
 export const STOPPED_AT_PC = "Stopped at the PC.";
 export const THREAD_LINE = "This is in a task thread: answer it in the app.";
 export const APPROVAL_LINE = "Open the app to approve. Reply /stop to cancel.";
+/** A coded notice's middle line: the app can still answer it. */
+export const APPROVAL_ELSEWHERE_LINE = "Answer in the app, or reply /stop to cancel.";
+/** A coded notice's last line. */
+export const codeLine = (code: string) => `Reply "yes ${code}" to allow it once, or "no ${code}" to refuse.`;
+/** An approval a phone with approvals on would answer, but too long to show whole: the app answers it. */
+export const TOO_LONG_LINE = "Too long to show here in full: open the app to approve. Reply /stop to cancel.";
+export const ALLOWED_ONCE = "Allowed once.";
+export const REFUSED = "Refused.";
+export const NOT_WAITING = "That request is no longer waiting.";
+export const CODES_CLOSED = "Three wrong codes: answer what is waiting in the app.";
+/** To the other chats that held a code for the requests three wrong codes closed. */
+export const CODES_CLOSED_ELSEWHERE = "Three wrong codes were sent from another phone: answer what is waiting in the app.";
+/** Logged instead of sending a message that would read as an answer to a code. */
+export const ANSWER_LIKE_DROPPED = "channels: a message that reads as an approval answer was not sent to a phone.";
+/** How long a code answers its request. */
+export const PHONE_CODE_TTL_MS = 10 * 60_000;
+/** Wrong codes from a chat that close its codes. */
+export const MAX_WRONG_APPROVAL_CODES = 3;
+/** How long a code that stopped answering is remembered, to be told it is no longer waiting (not counted as wrong). */
+const DEAD_CODE_MS = 60 * 60_000;
+const DEAD_CODES_KEPT = 100;
+/** The only messages that answer a code: "yes" or "no", then the four digits, in any case, with spaces around. */
+const CODE_ANSWER = /^\s*(yes|no)\s+(\d{4})\s*$/i;
 const VERBS: Record<LocalToolAction, string> = { "run-command": "run", "write-file": "write", "read-file": "read", "list-directory": "list", "use-app": "use" };
 
 export const PAIRED = "Paired. Send /help to see what you can do.";
@@ -77,7 +109,9 @@ export interface RouterDeps {
   /** Read only: the bots, and their transcripts (cards, notices) to word what the phone is told. */
   store: Pick<BoxStore, "rosterAgents" | "getAgent" | "entries">;
   /** All the router may do to a bot. Never resolvePermission, answerCard or closeCard. */
-  harness: Pick<Harness, "submitPrompt" | "interrupt" | "isRunning" | "isAwaiting" | "startFresh" | "compactNow">;
+  harness: Pick<Harness, "submitPrompt" | "interrupt" | "isRunning" | "isAwaiting" | "appPromptInTurn" | "startFresh" | "compactNow">;
+  /** All the router may do about a permission request (routerApprovals in host.ts). */
+  approvals: PhoneApprovals;
   owners: Owners;
   adapters: ChannelAdapter[];
   /** The "/name" commands the harness runs as a skill for the bot (each skill's qualifiedSkillCommand). */
@@ -95,6 +129,8 @@ export interface RouterDeps {
   transcribe?: (audio: { bytes: Uint8Array; mime: string }, options: { agentId: string | null; signal: AbortSignal }) => Promise<VoiceTranscription>;
   /** TRANSCRIBE_TIMEOUT_MS by default; tests pass less. */
   transcribeTimeoutMs?: number;
+  /** A number from 0 to 9999 for an approval's code. Default: node:crypto's randomInt (a test gives its own). */
+  randomCode?: () => number;
   now?: () => number;
   /** DEBOUNCE_MS by default; tests pass 0. */
   debounceMs?: number;
@@ -103,6 +139,39 @@ export interface RouterDeps {
   typingMaxMs?: number;
   /** Never given message text, a pairing code, a chat id or a number. */
   log(line: string): void;
+}
+
+/** A permission request in a bot's chat, by the id its card carries. */
+interface PermissionRequest {
+  agentId: string;
+  sessionId: string;
+  requestId: string;
+}
+
+/**
+ * What the router may do about a permission request. It names the request and, to settle it, allow
+ * (once) or not, and the phone: never a kind of request or a grant. The harness checks the request again.
+ */
+export interface PhoneApprovals {
+  /**
+   * What a phone is shown of it when a phone may answer it now (still pending, of a kind a phone may
+   * answer, box/phone-approvals.ts): the whole action, and where it would run (null: on the service it
+   * names). "too-long": of such a kind, but too long to show whole, so the app answers it. null: no.
+   */
+  phoneAction(request: PermissionRequest): { text: string; where: string | null; pc: boolean } | "too-long" | null;
+  /** One allow-once (`allow`) or one refusal, as from the app, recorded as this phone's. */
+  answerPermission(answer: PermissionRequest & { allow: boolean; phone: { via: ChannelId; number: string; label: string } }): "allowed" | "denied" | "not-pending" | "refused";
+}
+
+/** A code a chat was sent for a permission request, while it answers it. */
+interface ApprovalCode {
+  code: string;
+  channel: ChannelId;
+  agentId: string;
+  requestId: string;
+  at: number;
+  /** For a request on the PC (the daemon's): it answers only while the owner's second switch is on too. */
+  pc: boolean;
 }
 
 /** A file an owner's message carried, already in the attachments folder (the adapter checked where). */
@@ -131,6 +200,8 @@ interface Held {
   id: string;
   text: string;
   media?: Media;
+  /** When it was sent, by WhatsApp's clock. */
+  sentAt: number;
 }
 
 /** A chat's voice note being transcribed, and what the chat sent meanwhile, handled in order after it. */
@@ -211,6 +282,14 @@ export class ChannelRouter {
   private outbox: Promise<void> = Promise.resolve();
   private stopped = false;
   private readonly commands: Record<string, Command>;
+  /** By chat: the codes it was sent that still answer their request (as far as the router knows; see liveCodes). */
+  private readonly codes = new Map<string, ApprovalCode[]>();
+  /** By chat: codes that stopped answering, and when, so a late answer is told so without counting as wrong. */
+  private readonly deadCodes = new Map<string, Map<string, number>>();
+  /** By chat: wrong codes sent while it had live ones. */
+  private readonly wrongCodes = new Map<string, number>();
+  /** Requests (requestKey) three wrong codes closed to every phone, and when: no code answers them or is made for them. */
+  private readonly closedRequests = new Map<string, number>();
 
   constructor(private readonly deps: RouterDeps) {
     this.now = deps.now ?? Date.now;
@@ -260,6 +339,7 @@ export class ChannelRouter {
     this.pauses.clear();
     this.queues.clear();
     this.settling = [];
+    this.forgetCodes();
     await Promise.all(
       this.deps.adapters.map(async (adapter) => {
         try {
@@ -291,7 +371,8 @@ export class ChannelRouter {
     const media = mediaOf(message.media);
     if (media == null) dropFile(message.media);
     try {
-      this.fromOwner({ target: { channel, chat }, id: String(message.id ?? ""), text, media });
+      const sentAt = typeof message.timestampMs === "number" && Number.isFinite(message.timestampMs) ? message.timestampMs : 0;
+      this.fromOwner({ target: { channel, chat }, id: String(message.id ?? ""), text, media, sentAt });
     } catch {
       this.deps.log("channels: a message from a phone could not be handled.");
     }
@@ -299,11 +380,11 @@ export class ChannelRouter {
 
   /**
    * The owners changed (the host calls this after removing one): what waits for a chat that is no
-   * longer an owner's (messages to send, "typing", a burst, voice notes) is dropped.
+   * longer an owner's (messages to send, "typing", a burst, voice notes, approval codes) is dropped.
    */
   ownersChanged(): void {
     try {
-      const chats = new Set([...this.queues.keys(), ...this.bursts.keys(), ...this.lanes.keys(), ...this.seen.keys()]);
+      const chats = new Set([...this.queues.keys(), ...this.bursts.keys(), ...this.lanes.keys(), ...this.seen.keys(), ...this.codes.keys(), ...this.deadCodes.keys()]);
       for (const chat of chats) if (!this.isOwner(chat)) this.forget(chat);
       for (const [key, typing] of [...this.typing]) {
         if (this.isOwner(typing.target.chat)) continue;
@@ -341,6 +422,13 @@ export class ChannelRouter {
       return;
     }
     this.deps.owners.setChat(target.chat, { lastInboundAt: this.now() });
+    // An answer to an approval's code is taken at once, even while a voice note waits. A photo's or a
+    // file's caption is read the same way (the file is then dropped, and nothing reaches the bot). A
+    // voice note is not transcribed for codes: it goes to the bot as a prompt, as before.
+    if (message.media?.kind !== "voice" && this.approvalAnswer(message)) {
+      if (message.media != null) removeMedia(message.media.path);
+      return;
+    }
     const lane = this.lanes.get(target.chat);
     if (lane != null && !(message.media == null && dropsWaiting(message.text))) return void lane.held.push(message);
     this.handle(message);
@@ -452,6 +540,9 @@ export class ChannelRouter {
     this.discard(chat);
     this.seen.delete(chat);
     this.queues.delete(chat);
+    this.codes.delete(chat);
+    this.deadCodes.delete(chat);
+    this.wrongCodes.delete(chat);
   }
 
   /** Submits the chat's burst now: its texts joined with newlines, its files attached in the order they came. */
@@ -790,8 +881,10 @@ export class ChannelRouter {
     if (bot == null) return this.reply(target, NO_BOTS);
     const { harness } = this.deps;
     if (this.deps.summarising(bot.id)) return this.reply(target, `${bot.name} is summarising earlier messages.`);
-    // A turn that waits on the user is still running: waiting is said first.
+    // A turn that waits on the user is still running: waiting is said first. A turn started in the app with no prompt
+    // from this chat in it waits for the app, and what it waits for isn't the phone's to read.
     if (harness.isAwaiting(bot.id, MAIN_SESSION)) {
+      if (!this.flyingChats(bot.id).has(target.chat) && harness.appPromptInTurn(bot.id, MAIN_SESSION)) return this.reply(target, `${bot.name} is waiting for an answer in the app.`);
       const reason = this.deps.store.getAgent(bot.id)?.awaitingUserResponse?.reasonCopy?.trim();
       return this.reply(target, `${bot.name} is waiting for you.${reason != null && reason.length > 0 ? ` Waiting for: ${reason}` : ""}`);
     }
@@ -869,14 +962,34 @@ export class ChannelRouter {
       if (row == null || row.isGroup) return;
       const name = row.name;
       let text: string;
+      /** A main-session request a phone may answer: a chat whose owner turned approvals on gets a code for it. */
+      let coded: { ask: LocalToolPermissionAsk; action: { text: string; where: string | null; pc: boolean } | "too-long" } | null = null;
       if (from === "thread") {
         text = payload.kind === "question" ? `❓ ${name} asks: ${payload.preview}\n${THREAD_LINE}` : `⏸ ${name} needs your OK on your PC to run: ${clipTarget(payload.preview)}\n${THREAD_LINE}`;
       } else {
         // The turn now waits on the user: no "typing" meanwhile.
         this.pauseTyping(agentId);
         text = payload.kind === "question" ? this.questionText(agentId, name, payload.preview) : this.approvalText(agentId, name, payload.preview);
+        if (payload.kind === "needs-approval") coded = this.phoneAnswerable(agentId);
       }
-      for (const target of this.noticeTargets(agentId, from === "main")) this.post(target, text);
+      for (const target of this.noticeTargets(agentId, from === "main")) {
+        if (coded == null || !this.deps.owners.approvesFromPhone(target.chat)) {
+          this.post(target, text);
+          continue;
+        }
+        const { ask, action } = coded;
+        if (action === "too-long") {
+          this.post(target, this.approvalText(agentId, name, payload.preview, TOO_LONG_LINE));
+          continue;
+        }
+        // A request on the PC is offered only to a chat whose owner turned the second switch on too.
+        if (action.pc && !this.deps.owners.approvesPcFromPhone(target.chat)) {
+          this.post(target, text);
+          continue;
+        }
+        const code = this.issueCode(target, agentId, ask.requestId, action.pc);
+        this.post(target, code != null ? this.codedApprovalText(name, ask, action, code) : text);
+      }
     } catch {
       this.deps.log("channels: a bot's question or approval could not be sent to a phone.");
     }
@@ -896,27 +1009,209 @@ export class ChannelRouter {
    * The approval, from its card: the tool's action, the first TARGET_CHARS characters of what it would act
    * on (on one line), and on which computer. As written (a command is not Markdown); the PC shows all of it.
    */
-  private approvalText(agentId: string, name: string, preview: string): string {
+  private approvalText(agentId: string, name: string, preview: string, line = APPROVAL_LINE): string {
     const card = this.pendingCard(agentId);
     const ask = card?.message.type === "local-tool-permission" ? card.message.ask : null;
-    if (ask == null) return `⏸ ${name} needs your OK on your PC to run: ${clipTarget(preview)}\n${APPROVAL_LINE}`;
+    if (ask == null) return `⏸ ${name} needs your OK on your PC to run: ${clipTarget(preview)}\n${line}`;
     const what = `${ask.subagent != null ? `${ask.subagent.title}: ` : ""}${clipTarget(ask.target)}`;
     const where = ask.machineLabel != null && ask.machineLabel.length > 0 ? ` (on ${ask.machineLabel})` : "";
-    return `⏸ ${name} needs your OK on your PC to ${VERBS[ask.action] ?? "run"}: ${what}${where}\n${APPROVAL_LINE}`;
+    return `⏸ ${name} needs your OK on your PC to ${VERBS[ask.action] ?? "run"}: ${what}${where}\n${line}`;
+  }
+
+  // ---- approvals from the phone -----------------------------------------------------------------
+
+  /** The main session's pending permission card, when a phone may answer it, and what a phone is shown of it (the harness decides). */
+  private phoneAnswerable(agentId: string): { ask: LocalToolPermissionAsk; action: { text: string; where: string | null; pc: boolean } | "too-long" } | null {
+    const card = this.pendingCard(agentId);
+    if (card?.message.type !== "local-tool-permission") return null;
+    const ask = card.message.ask;
+    const action = this.deps.approvals.phoneAction({ agentId, sessionId: MAIN_SESSION, requestId: ask.requestId });
+    return action != null ? { ask, action } : null;
   }
 
   /**
-   * Who hears of a bot's question or approval: the chats whose prompt is in its turn (even a quiet
-   * one, for its own turn), else every owner's chat that isn't quiet. `ownTurn` false: a task thread's,
-   * which no chat started: the in-flight chats that aren't quiet, or when all of them are, every
-   * owner's chat that isn't quiet.
+   * The notice for a chat that may answer it: the whole action as the harness gives it, in a monospace
+   * block so nothing in it is taken for WhatsApp formatting (it never holds "```" and is never clipped:
+   * phoneShowable), where it would run, and the code's line last. Not "on your PC": the app answers it too.
+   */
+  private codedApprovalText(name: string, ask: LocalToolPermissionAsk, action: { text: string; where: string | null; pc: boolean }, code: string): string {
+    const where = action.where != null ? ` (on ${action.where})` : "";
+    return `⏸ ${name} needs your OK to ${VERBS[ask.action] ?? "run"}${where}:\n\`\`\`\n${action.text}\n\`\`\`\n${APPROVAL_ELSEWHERE_LINE}\n${codeLine(code)}`;
+  }
+
+  /**
+   * A new four-digit code for this request and chat, from node:crypto, unlike any the chat holds or was
+   * recently sent; null (the notice goes without one) when none could be drawn.
+   */
+  private issueCode(target: ChatRef, agentId: string, requestId: string, pc: boolean): string | null {
+    const chat = target.chat;
+    if (this.closedRequests.has(requestKey(agentId, requestId))) return null;
+    const live = this.liveCodes(chat);
+    const taken = new Set([...live.map((entry) => entry.code), ...(this.deadCodes.get(chat)?.keys() ?? [])]);
+    for (let tries = 0; tries < 20; tries++) {
+      const code = String(this.deps.randomCode?.() ?? randomInt(10_000)).padStart(4, "0");
+      if (taken.has(code)) continue;
+      this.codes.set(chat, [...live, { code, channel: target.channel, agentId, requestId, at: this.now(), pc }]);
+      return code;
+    }
+    return null;
+  }
+
+  /**
+   * The chat's codes that still answer: younger than PHONE_CODE_TTL_MS, the owner's setting still on (and
+   * for a request on the PC, the second switch too),
+   * and the request still one a phone may answer (pending: not settled anywhere, its turn not over).
+   * The rest are moved to the dead ones.
+   */
+  private liveCodes(chat: string): ApprovalCode[] {
+    const now = this.now();
+    const allowed = this.deps.owners.approvesFromPhone(chat);
+    const pcAllowed = this.deps.owners.approvesPcFromPhone(chat);
+    const live: ApprovalCode[] = [];
+    for (const entry of this.codes.get(chat) ?? []) {
+      let answers = false;
+      try {
+        answers = allowed && (!entry.pc || pcAllowed) && now - entry.at < PHONE_CODE_TTL_MS && !this.closedRequests.has(requestKey(entry.agentId, entry.requestId)) && showable(this.deps.approvals.phoneAction({ agentId: entry.agentId, sessionId: MAIN_SESSION, requestId: entry.requestId }));
+      } catch {
+        answers = false;
+      }
+      if (answers) live.push(entry);
+      else this.killCode(chat, entry.code);
+    }
+    if (live.length > 0) this.codes.set(chat, live);
+    else {
+      this.codes.delete(chat);
+      this.wrongCodes.delete(chat);
+    }
+    const dead = this.deadCodes.get(chat);
+    if (dead != null) {
+      for (const [code, at] of dead) if (now - at >= DEAD_CODE_MS) dead.delete(code);
+      if (dead.size === 0) this.deadCodes.delete(chat);
+    }
+    return live;
+  }
+
+  /** The code no longer answers: remembered for a while as dead. */
+  private killCode(chat: string, code: string): void {
+    const live = (this.codes.get(chat) ?? []).filter((entry) => entry.code !== code);
+    if (live.length > 0) this.codes.set(chat, live);
+    else this.codes.delete(chat);
+    let dead = this.deadCodes.get(chat);
+    if (dead == null) this.deadCodes.set(chat, (dead = new Map()));
+    dead.set(code, this.now());
+    if (dead.size > DEAD_CODES_KEPT) dead.delete(dead.keys().next().value!);
+  }
+
+  /**
+   * "yes NNNN" or "no NNNN" (and nothing else) from a chat whose owner turned approvals on, or that holds
+   * codes, is an answer, and true: a live code of the chat's settles its request once, as one allow-once
+   * or one refusal from the app; a dead or unknown one is told it is no longer waiting; the third wrong
+   * code while the chat has live ones closes them all (the app still answers them). A message sent longer
+   * ago than STALE_MS is never an answer. Anything else is false and handled as before.
+   */
+  private approvalAnswer(message: Held): boolean {
+    const match = CODE_ANSWER.exec(message.text);
+    if (match == null) return false;
+    const { target } = message;
+    const chat = target.chat;
+    const live = this.liveCodes(chat);
+    if (live.length === 0 && !this.deadCodes.has(chat) && !this.deps.owners.approvesFromPhone(chat)) return false;
+    if (message.sentAt < this.now() - STALE_MS) {
+      this.reply(target, NOT_WAITING);
+      return true;
+    }
+    const code = match[2];
+    const hit = live.find((entry) => entry.code === code);
+    if (hit != null) {
+      this.killCode(chat, code);
+      const owner = this.deps.owners.list().find((known) => known.chat === chat);
+      const phone = { via: target.channel, number: owner?.number ?? "", label: owner?.label ?? "" };
+      let result: ReturnType<PhoneApprovals["answerPermission"]>;
+      try {
+        result = this.deps.approvals.answerPermission({ agentId: hit.agentId, sessionId: MAIN_SESSION, requestId: hit.requestId, allow: match[1].toLowerCase() === "yes", phone });
+      } catch {
+        this.deps.log("channels: an answer from a phone could not be passed on.");
+        result = "not-pending";
+      }
+      this.reply(target, result === "allowed" ? ALLOWED_ONCE : result === "denied" ? REFUSED : NOT_WAITING);
+      return true;
+    }
+    if (live.length === 0 || this.deadCodes.get(chat)?.has(code) === true) {
+      this.reply(target, NOT_WAITING);
+      return true;
+    }
+    const wrong = (this.wrongCodes.get(chat) ?? 0) + 1;
+    if (wrong < MAX_WRONG_APPROVAL_CODES) {
+      this.wrongCodes.set(chat, wrong);
+      this.reply(target, NOT_WAITING);
+      return true;
+    }
+    this.closeRequests(chat, live);
+    this.reply(target, CODES_CLOSED);
+    return true;
+  }
+
+  /**
+   * Three wrong codes from `chat`: the requests its live codes were for are closed to every phone. Every
+   * code for them dies, none is made for them again, and each other chat that held one is told once.
+   */
+  private closeRequests(chat: string, live: ApprovalCode[]): void {
+    const now = this.now();
+    for (const [key, at] of this.closedRequests) if (now - at >= PHONE_CODE_TTL_MS) this.closedRequests.delete(key);
+    const closing = new Set(live.map((entry) => requestKey(entry.agentId, entry.requestId)));
+    for (const key of closing) this.closedRequests.set(key, now);
+    this.wrongCodes.delete(chat);
+    for (const [other, entries] of [...this.codes]) {
+      const hit = entries.filter((entry) => closing.has(requestKey(entry.agentId, entry.requestId)));
+      for (const entry of hit) this.killCode(other, entry.code);
+      if (hit.length > 0 && other !== chat) this.reply({ channel: hit[0].channel, chat: other }, CODES_CLOSED_ELSEWHERE);
+    }
+  }
+
+  /** An owner's setting changed (the host calls this): a chat whose owner turned it off holds no live code. */
+  approvalsChanged(): void {
+    try {
+      for (const chat of [...this.codes.keys()]) this.liveCodes(chat);
+    } catch {
+      this.deps.log("channels: a change of approvals could not be handled.");
+    }
+  }
+
+  /** Unlink, reset or the box stopping: no code answers anything any more, and none is remembered. */
+  forgetCodes(channel?: ChannelId): void {
+    for (const [chat, entries] of [...this.codes]) {
+      if (channel != null && entries.every((entry) => entry.channel !== channel)) continue;
+      this.codes.delete(chat);
+      this.deadCodes.delete(chat);
+      this.wrongCodes.delete(chat);
+    }
+    if (channel == null) {
+      this.deadCodes.clear();
+      this.wrongCodes.clear();
+    }
+  }
+
+  /**
+   * Who hears of a bot's question or approval. `ownTurn` (the main session's): the chats whose prompt is
+   * in its turn (even a quiet one, for its own turn); with none, no one when the turn took in a prompt
+   * from the app (the user is there), else (an automation's run, a run a background command's end
+   * started) every owner's chat that isn't quiet. `ownTurn` false: a task thread's, which no chat
+   * started: the in-flight chats that aren't quiet, or when all of them are, every owner's chat that
+   * isn't quiet.
    */
   private noticeTargets(agentId: string, ownTurn: boolean): ChatRef[] {
-    const flying = new Map<string, ChatRef>();
-    for (const turn of this.inFlight) if (turn.agentId === agentId) flying.set(turn.target.chat, turn.target);
+    const flying = this.flyingChats(agentId);
     if (flying.size > 0 && ownTurn) return [...flying.values()];
+    if (ownTurn && this.deps.harness.appPromptInTurn(agentId, MAIN_SESSION)) return [];
     const awake = [...flying.values()].filter((target) => !this.isQuiet(target.chat));
     return awake.length > 0 ? awake : this.ownerTargets().filter((target) => !this.isQuiet(target.chat));
+  }
+
+  /** The chats with a prompt in the bot's turn, by chat id. */
+  private flyingChats(agentId: string): Map<string, ChatRef> {
+    const flying = new Map<string, ChatRef>();
+    for (const turn of this.inFlight) if (turn.agentId === agentId) flying.set(turn.target.chat, turn.target);
+    return flying;
   }
 
   /** Every owner's chat, on each adapter. */
@@ -1012,6 +1307,9 @@ export class ChannelRouter {
 
   private async send(target: ChatRef, text: string, bot?: string): Promise<void> {
     if (this.stopped) return;
+    // A message that reads as an answer to a code is never sent: with "my own number" it would land in the
+    // chat the answers come from.
+    if (CODE_ANSWER.test(text)) return void this.deps.log(ANSWER_LIKE_DROPPED);
     const adapter = this.adapterFor(target.channel);
     if (adapter == null) return;
     if (!this.isOwner(target.chat)) return void this.queues.delete(target.chat);
@@ -1019,6 +1317,7 @@ export class ChannelRouter {
     const header = name.length > 0 && this.bots().length > 1 ? `*${name}*\n\n` : "";
     const chunks = chunkText(text, Math.max(1, adapter.capabilities.maxText - header.length));
     if (chunks.length === 0) return;
+    if (chunks.some((chunk) => CODE_ANSWER.test(chunk))) return void this.deps.log(ANSWER_LIKE_DROPPED);
     chunks[0] = header + chunks[0];
     const queue = this.queues.get(target.chat) ?? [];
     queue.push({ target, chunks, at: this.now(), started: false });
@@ -1075,6 +1374,8 @@ export class ChannelRouter {
             this.deps.log("channels: messages waiting for a phone could not be sent.");
           });
       } else if (status?.state === "off") {
+        // Unlinked (from the app or the phone): no code sent over this channel answers anything.
+        this.forgetCodes(adapter.id);
         for (const [chat, queue] of [...this.queues]) {
           const kept = queue.filter((item) => item.target.channel !== adapter.id);
           if (kept.length > 0) this.queues.set(chat, kept);
@@ -1176,6 +1477,17 @@ function removeMedia(path: string): void {
   } catch {
     // Already gone, or other files are in the folder.
   }
+}
+
+/** The key of a pending request across bots: its bot's id and its request id, on two lines. */
+function requestKey(agentId: string, requestId: string): string {
+  return `${agentId}
+${requestId}`;
+}
+
+/** A phone may answer it with a code: the harness gave the whole action to show (showable, not refused). */
+function showable(action: ReturnType<PhoneApprovals["phoneAction"]>): boolean {
+  return action != null && action !== "too-long";
 }
 
 /** An approval's target as a phone is shown it: on one line, its first TARGET_CHARS characters, "…" when cut. */

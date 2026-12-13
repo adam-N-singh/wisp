@@ -678,14 +678,19 @@ export class McpManager {
     return connection?.status === "ready" ? connection.clientHeaders() : null;
   }
 
-  /** Tools of every ready server, exposed to the model as `mcp__<serverId>__<tool>`; switched-off tools aren't among them. */
-  readyTools(): Array<{ qualifiedName: string; serverId: string; serverName: string; tool: McpTool }> {
-    const out: Array<{ qualifiedName: string; serverId: string; serverName: string; tool: McpTool }> = [];
+  /**
+   * Tools of every ready server, exposed to the model as `mcp__<serverId>__<tool>`; switched-off tools aren't
+   * among them. `transport` says whether the server is one the box reaches over HTTP (at `url`) or a process it starts.
+   */
+  readyTools(): Array<{ qualifiedName: string; serverId: string; serverName: string; transport: "http" | "stdio"; url?: string; tool: McpTool }> {
+    const out: Array<{ qualifiedName: string; serverId: string; serverName: string; transport: "http" | "stdio"; url?: string; tool: McpTool }> = [];
     for (const [serverId, connection] of this.connections) {
       if (connection.status !== "ready") continue;
       const disabled = new Set(connection.config.disabledTools ?? []);
+      const config = connection.config;
+      const where = config.transport === "http" ? { transport: "http" as const, url: config.url } : { transport: "stdio" as const };
       for (const tool of connection.tools) {
-        if (!disabled.has(tool.name)) out.push({ qualifiedName: `mcp__${serverId}__${tool.name}`.slice(0, 64), serverId, serverName: mcpServerLabel(connection.config), tool });
+        if (!disabled.has(tool.name)) out.push({ qualifiedName: `mcp__${serverId}__${tool.name}`.slice(0, 64), serverId, serverName: mcpServerLabel(connection.config), ...where, tool });
       }
     }
     return out;

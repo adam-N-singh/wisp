@@ -148,6 +148,8 @@ import { clipQuote, MessageActionError, quoteOf, replyContext, replyRoleOf } fro
 import { OutlineTracker } from "./outline";
 import { applyDelta, contextNotesText, conversationKey, type LearnedState, learnedDiffers, learnedNotes, learnedState, type PromptSnapshot, snapshotReason, toolsKey } from "./prompt-snapshot";
 import { libraryPage, pageCard, pageEditsSince } from "./pages";
+import { type PermissionOrigin, phoneApprovableMcpUrl, phoneMayAnswer, phoneMayAnswerOnPc, phoneShowable } from "./phone-approvals";
+import { pcPhoneText } from "../shared/phone-pc-approvals";
 import { invokedSkillText, skillForPrompt } from "./skills";
 import type { BoxStore, HeldSeqs, PageRecord } from "./store";
 import { type SubagentLimits, Subagents } from "./subagents";
@@ -200,6 +202,11 @@ export interface LocalToolCall {
 
 export interface HarnessDeps {
   store: BoxStore;
+  /**
+   * The box runs on this PC (the box process the app starts), not on a server: only then may a phone be
+   * offered a code for a request of the daemon's (phoneMayAnswerOnPc). Main checks it again by its own record.
+   */
+  onThisPc?: boolean;
   models(): BoxModelConfig | null;
   resolveDeps: ResolveDeps;
   workspaceRoot(): string;
@@ -316,8 +323,10 @@ interface Run {
   tokens: number;
   /** Told how the run ended. */
   settled: Array<(outcome: TurnOutcome) => void>;
+  /** The run took in a prompt sent from the app (fromApp): the phone channel tells no phone of it unless a phone's prompt is in it too. */
+  fromApp: boolean;
   /** A prompt that came in after the run was stopped: a run of its own answers it once this one has wound down. */
-  next?: { turn: number; clientNonce: string; settled: Array<(outcome: TurnOutcome) => void> };
+  next?: { turn: number; clientNonce: string; settled: Array<(outcome: TurnOutcome) => void>; fromApp?: boolean };
   /** The fallback model answering for the rest of `turn`, after the agent's own model couldn't; the next turn tries its own again. */
   fallback?: { turn: number; model: ResolvedModel };
   /** The run's failing tool calls, so the same one isn't repeated without end. */
@@ -338,7 +347,26 @@ interface Run {
   manual?: true;
 }
 
-type Waiter = { c: Conversation; entryId: string; kind: "permission" | "widget"; resolve: (value: string) => void; reject: (error: Error) => void };
+/** `permission`: a permission request's origin, what it asks and the daemon's id for it, for the phone's check (phone-approvals.ts). */
+type Waiter = {
+  c: Conversation;
+  entryId: string;
+  kind: "permission" | "widget";
+  /** A permission request's: where it comes from, its ask, and `action`, the whole of what it would do as a phone would be shown it. */
+  /** `daemonOffered`: the daemon offered the request to paired phones too (a request of its own only). */
+  permission?: { origin: PermissionOrigin; ask: PermissionAsk; action: string; daemonApprovalId: string | undefined; daemonOffered?: boolean };
+  resolve: (value: string) => void;
+  reject: (error: Error) => void;
+};
+
+/** A paired phone that answers a permission request (answerPermissionFromPhone). */
+export interface PhoneAnswer {
+  agentId: string;
+  sessionId: string;
+  requestId: string;
+  allow: boolean;
+  phone: { via: ChannelId; number: string; label: string };
+}
 
 /**
  * The places in its session's order a model step holds from when its request goes out. Its entries
@@ -404,6 +432,9 @@ function reportable(cause: unknown): unknown {
 
 const preview = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, 200);
 
+/** A prompt the user sent from the app: typed in a chat (or a skill's Run now) or in the desktop mount. */
+const fromApp = (source: MessageEntry["source"]) => source === "user" || source === "desktop-mount";
+
 /** Entries as clients see them: replay state stays in the box. */
 export function publicEntry<T extends TranscriptEntry>(entry: T): T {
   if (entry.kind !== "message" || entry.replay == null) return entry;
@@ -418,6 +449,10 @@ export class Harness {
   private summarising = new Set<string>();
   /** By conversation key, then requestId (permission cards) or entryId (widgets). */
   private waiters = new Map<string, Waiter>();
+  /** By waiter key: the paired phone whose answer settled the permission request, until its card records it. */
+  private readonly phoneAnswered = new Map<string, PhoneAnswer["phone"]>();
+  /** By the daemon's approval id: what a phone that allowed a request of the daemon's once was shown, for the resend (approval.phone). */
+  private readonly phoneShownToDaemon = new Map<string, string>();
   private emitted = new Set<string>();
   /** The full conversation outline's items as last sent on the "outline" channel (the main sessions'). */
   private outline = new OutlineTracker();
@@ -482,6 +517,16 @@ export class Harness {
   }
 
   /**
+   * Whether the session's run under way took in a prompt sent from the app (typed there, a skill's Run now,
+   * the desktop mount), from its first prompt or one folded into it; false with no run. Prompts from a
+   * phone, automations and quiet notes don't count. The phone channel reads it; nothing the model is
+   * sent depends on it.
+   */
+  appPromptInTurn(agentId: string, sessionId: string = MAIN_SESSION): boolean {
+    return this.runs.get(conversation(agentId, sessionId).key)?.fromApp === true;
+  }
+
+  /**
    * The session's run waits on the helper model writing a summary of its earlier messages: only while
    * that request is out. A group chat member's deadline pauses meanwhile, as for an approval.
    */
@@ -507,6 +552,8 @@ export class Harness {
       clientNonce: string | null;
       source: MessageEntry["source"];
       skill?: InvokedSkill | null;
+      /** Sent from the app though its source isn't "user" (an automation's Run now): the run counts as the app's (fromApp). */
+      startedInApp?: boolean;
       /** The one attachment is a recording sent as a voice memo, and the prompt is its transcript. */
       voiceMemo?: Pick<VoiceMemo, "durationMs" | "provider" | "words">;
       replyToId?: string | null;
@@ -593,17 +640,19 @@ export class Harness {
     }
     const run = this.runs.get(c.key);
     const told = settled != null ? [settled] : [];
+    const app = fromApp(input.source) || input.startedInApp === true;
     if (run != null && !run.abort.signal.aborted && run.manual == null) {
       run.pendingInput = true;
       run.turn = turn;
       run.quietFrom = undefined;
       run.clientNonce = nonce ?? run.clientNonce;
       run.settled.push(...told);
+      if (app) run.fromApp = true;
     } else if (run != null) {
       // Stopped (or started fresh) and still winding down, or compacting on request: the prompt is the next run's, not this one's.
-      run.next = { turn, clientNonce: nonce ?? message.id, settled: [...(run.next?.settled ?? []), ...told] };
+      run.next = { turn, clientNonce: nonce ?? message.id, settled: [...(run.next?.settled ?? []), ...told], fromApp: run.next?.fromApp === true || app };
     } else {
-      void this.run(c, turn, nonce ?? message.id, told);
+      void this.run(c, turn, nonce ?? message.id, told, app);
     }
     return true;
   }
@@ -729,6 +778,46 @@ export class Harness {
     if (waiter == null || waiter.entryId !== entryId) throw new Error("That permission request is no longer pending.");
     this.waiters.delete(key);
     waiter.resolve(resolution);
+  }
+
+  /**
+   * What a paired phone is shown of this permission request, when it may answer it now: the request is
+   * still pending, its origin and ask pass phoneMayAnswer (phone-approvals.ts), and the whole action fits
+   * a notice whole and as it reads (phoneShowable: its length, hidden characters, lines, blanks): `text`, and `where` it would run (null: on the service it names).
+   * "too-long" when only the fit fails; null otherwise. Whether the phone's owner turned approvals on is
+   * the phone channel's to check.
+   */
+  phoneAction(agentId: string, sessionId: string, requestId: string): { text: string; where: string | null; pc: boolean } | "too-long" | null {
+    const waiter = this.waiters.get(this.waiterKey(conversation(agentId, sessionId), requestId));
+    const permission = waiter?.kind === "permission" ? waiter.permission : undefined;
+    if (permission == null) return null;
+    const pc = permission.origin === "pc-daemon";
+    const may = pc
+      ? phoneMayAnswerOnPc(permission.ask, sessionId, { approvalId: permission.daemonApprovalId, offered: permission.daemonOffered === true, onThisPc: this.deps.onThisPc === true })
+      : phoneMayAnswer(permission.origin, permission.ask, sessionId, permission.daemonApprovalId);
+    if (!may) return null;
+    if (!phoneShowable(permission.action)) return "too-long";
+    const where = permission.ask.machineLabel;
+    return { text: permission.action, where: where != null && where.length > 0 ? where : null, pc };
+  }
+
+  /**
+   * A paired phone's answer: settles the request exactly as one Allow once (`allow`) or one Deny from the
+   * app would, and its card records the phone. Nothing else can be given: no Always, no Never. "not-pending"
+   * when it was settled or ended meanwhile; "refused" (and nothing changes) when a phone may not answer it.
+   */
+  answerPermissionFromPhone(answer: PhoneAnswer): "allowed" | "denied" | "not-pending" | "refused" {
+    const key = this.waiterKey(conversation(answer.agentId, answer.sessionId), answer.requestId);
+    const waiter = this.waiters.get(key);
+    if (waiter == null) return "not-pending";
+    const action = this.phoneAction(answer.agentId, answer.sessionId, answer.requestId);
+    if (action == null || action === "too-long") return "refused";
+    this.waiters.delete(key);
+    this.phoneAnswered.set(key, { via: answer.phone.via, number: answer.phone.number, label: answer.phone.label });
+    const permission = waiter.permission;
+    if (answer.allow === true && permission?.origin === "pc-daemon" && permission.daemonApprovalId != null) this.phoneShownToDaemon.set(permission.daemonApprovalId, permission.action);
+    waiter.resolve(answer.allow === true ? "allow-once" : "deny");
+    return answer.allow === true ? "allowed" : "denied";
   }
 
   /** Answers a question card; false (and nothing changes) for anything else, a permission request above all. */
@@ -864,7 +953,7 @@ export class Harness {
 
     const c: Conversation = { ...session, epoch: this.deps.store.ordered(agentId, sessionId).epoch };
     const turn = this.deps.store.nextTurn(agentId, sessionId);
-    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce: "", pendingInput: false, pagesWritten: new Set(), firstTurn: turn, settled: [], tokens: 0, guard: new LoopGuard(), guardTurn: turn, manual: true };
+    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce: "", pendingInput: false, pagesWritten: new Set(), firstTurn: turn, settled: [], fromApp: false, tokens: 0, guard: new LoopGuard(), guardTurn: turn, manual: true };
     this.runs.set(c.key, run);
     this.patch(c, { isRunning: true, currentActivity: { kind: "thinking" } });
     try {
@@ -875,7 +964,7 @@ export class Harness {
       if (this.deps.store.getAgent(agentId) != null) this.patch(c, { isRunning: false, currentActivity: undefined });
       this.sessionLive.delete(c.key);
       // A prompt sent meanwhile gets its run now, as one sent while a run winds down does.
-      if (run.next != null && this.deps.store.getAgent(agentId) != null && !this.gone.has(c.key)) void this.run(session, run.next.turn, run.next.clientNonce, run.next.settled);
+      if (run.next != null && this.deps.store.getAgent(agentId) != null && !this.gone.has(c.key)) void this.run(session, run.next.turn, run.next.clientNonce, run.next.settled, run.next.fromApp === true);
       else {
         for (const settle of run.next?.settled ?? []) settle({ outcome: "cancelled", texts: [] });
         // As a run's end does: a thread marked as finished meanwhile tells its chat now.
@@ -935,12 +1024,12 @@ export class Harness {
 
   // ---- the run loop ------------------------------------------------------------------
 
-  private async run(session: Conversation, turn: number, clientNonce: string, settled: Run["settled"] = []): Promise<void> {
+  private async run(session: Conversation, turn: number, clientNonce: string, settled: Run["settled"] = [], app = false): Promise<void> {
     const agentId = session.agentId;
     this.gone.delete(session.key);
     // What the run writes belongs to the conversation as it is now: not to one started fresh under it.
     const c: Conversation = { ...session, epoch: this.deps.store.ordered(agentId, session.sessionId).epoch };
-    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce, pendingInput: false, pagesWritten: new Set(), firstTurn: turn, settled, tokens: 0, guard: new LoopGuard(), guardTurn: turn };
+    const run: Run = { c, abort: new AbortController(), turn, nextStep: 1, clientNonce, pendingInput: false, pagesWritten: new Set(), firstTurn: turn, settled, fromApp: app, tokens: 0, guard: new LoopGuard(), guardTurn: turn };
     this.runs.set(c.key, run);
     this.patch(c, { isRunning: true, currentActivity: { kind: "thinking" } });
     let finalText = "";
@@ -1089,7 +1178,7 @@ export class Harness {
         for (const settle of run.settled) settle(outcome);
       }
       // A prompt sent after it was stopped gets a run of its own.
-      if (run.next != null && this.deps.store.getAgent(agentId) != null && !this.gone.has(c.key)) void this.run(session, run.next.turn, run.next.clientNonce, run.next.settled);
+      if (run.next != null && this.deps.store.getAgent(agentId) != null && !this.gone.has(c.key)) void this.run(session, run.next.turn, run.next.clientNonce, run.next.settled, run.next.fromApp === true);
       else for (const settle of run.next?.settled ?? []) settle({ outcome: "cancelled", texts: [] });
     }
   }
@@ -1718,7 +1807,7 @@ export class Harness {
         if (cloud == null || config == null) return finish("failed", "", "The cloud computer isn't set up. Ask the user to add an E2B API key in Settings → Cloud computer, or switch this agent to This PC.");
         if (cloudTool.mutating && config.askBeforeCommands) {
           const target = String(args.command ?? args.path ?? args.url ?? args.text ?? name);
-          const resolution = await this.requestPermission(c, run, turn, step, entry, {
+          const resolution = await this.requestPermission(c, run, turn, step, entry, { origin: "cloud-computer", action: cloudAction(name, args) }, {
             action: name === "run_shell" ? "run-command" : name.startsWith("computer_") || name === "open_url" ? "use-app" : "write-file",
             target,
             title: name === "run_shell" ? "Run a command on the cloud computer" : `${entry.summary ?? name} on the cloud computer`,
@@ -1747,9 +1836,13 @@ export class Harness {
       const mcpTool = this.deps.mcp.readyTools().find((tool) => sanitizeToolName(tool.qualifiedName) === name);
       if (mcpTool != null) {
         if (!this.deps.store.isMcpToolAllowed(mcpTool.qualifiedName)) {
-          const resolution = await this.requestPermission(c, run, turn, step, entry, {
+          // A public https server's tool acts on its service, not on the computer the box runs on: no computer is named.
+          const reached = mcpTool.transport === "http" && phoneApprovableMcpUrl(mcpTool.url ?? "");
+          const target = `${mcpTool.serverName}: ${mcpTool.tool.name}`;
+          const resolution = await this.requestPermission(c, run, turn, step, entry, { origin: reached ? "mcp-http" : "mcp-local", action: `${target} ${JSON.stringify(args)}` }, {
             action: "use-app",
-            target: `${mcpTool.serverName}: ${mcpTool.tool.name}`,
+            target,
+            ...(reached ? { machineLabel: "" } : {}),
             title: `Use ${mcpTool.tool.name} from ${mcpTool.serverName}`,
             description: mcpTool.tool.description.slice(0, 300),
             toolId: mcpTool.qualifiedName,
@@ -1795,9 +1888,19 @@ export class Harness {
               // Once, or once more after the user's answer when the daemon doesn't carry the first approval over.
               if (approval != null && (answer == null || approvalsAfterAnswer++ > 0)) return finish("failed", "", "The tool asked for approval twice.");
               // The card carries the daemon's approval id, which it checks when the call comes back.
-              const resolution = await this.requestPermission(c, run, turn, step, entry, result.ask, result.approvalId);
+              // What a phone is shown is the daemon's own text (pcPhoneText), which main compares with its own copy.
+              const from = { origin: "pc-daemon" as const, action: pcPhoneText(result.ask), daemonOffered: result.phoneApprovable === true };
+              // What a phone was shown is read once and dropped, also when the wait throws.
+              let resolution: Awaited<ReturnType<typeof this.requestPermission>>;
+              let shown: string | undefined;
+              try {
+                resolution = await this.requestPermission(c, run, turn, step, entry, from, result.ask, result.approvalId);
+              } finally {
+                shown = result.approvalId != null ? this.phoneShownToDaemon.get(result.approvalId) : undefined;
+                if (result.approvalId != null) this.phoneShownToDaemon.delete(result.approvalId);
+              }
               if (resolution === "deny") return finish("failed", "", "The user denied this action.");
-              approval = { resolution, entryId: entry.id, ...(result.approvalId != null ? { requestId: result.approvalId } : {}) };
+              approval = { resolution, entryId: entry.id, ...(result.approvalId != null ? { requestId: result.approvalId } : {}), ...(shown != null && resolution === "allow-once" ? { phone: { shown } } : {}) };
               continue;
             }
             if (result.kind === "ask-user") {
@@ -1842,7 +1945,12 @@ export class Harness {
     }
   }
 
-  private async requestPermission(c: Conversation, run: Run, turn: number, step: number, toolEntry: ToolCallEntry, ask: PermissionAsk, approvalId?: string): Promise<Resolution> {
+  /**
+   * Shows a permission card and waits for its answer. `from`: the code that raises it (its origin,
+   * phone-approvals.ts: with the ask, it decides whether a paired phone may answer) and the whole of what
+   * it would do, as a phone would be shown it (phoneAction).
+   */
+  private async requestPermission(c: Conversation, run: Run, turn: number, step: number, toolEntry: ToolCallEntry, from: { origin: PermissionOrigin; action: string; daemonOffered?: boolean }, ask: PermissionAsk, approvalId?: string): Promise<Resolution> {
     const agentId = c.agentId;
     // A background subagent fails it, unless the agent lets it ask (its card then goes to its parent's chat, as a foreground one's does).
     const refused = c.sessionId !== MAIN_SESSION ? this.subagents.approvalRefusal(agentId, c.sessionId) : null;
@@ -1858,17 +1966,27 @@ export class Harness {
     // A Claude Code subagent's ask names it, as a subagent of the app's own does (Subagents.awaitingFor).
     const what = `${ask.subagent != null ? `${ask.subagent.title}: ` : ""}${ask.title ?? ask.target}`;
     const row = this.patch(c, this.waitingFor(c, { reason: "approval", reasonCopy: what, since: Date.now(), tabId: "chat" }));
-    this.activity(c, { agentId, name: row?.name ?? "Agent", kind: "needs-approval", preview: what });
+    // Waited on before it is told, so that whoever hears of it (the phone channel) finds it pending.
+    const waiting = this.wait(c, card.id, requestId, "permission", run.abort.signal, { origin: from.origin, ask: { ...ask, machineLabel: ask.machineLabel ?? os.hostname() }, action: from.action, daemonApprovalId: approvalId, ...(from.daemonOffered === true ? { daemonOffered: true } : {}) });
+    try {
+      this.activity(c, { agentId, name: row?.name ?? "Agent", kind: "needs-approval", preview: what });
+    } catch {
+      // Telling of it failed: the request still waits on its card, and a code a phone was sent still answers it.
+    }
 
     let resolution: Resolution;
+    const key = this.waiterKey(c, requestId);
     try {
-      resolution = (await this.wait(c, card.id, requestId, "permission", run.abort.signal)) as Resolution;
+      resolution = (await waiting) as Resolution;
     } catch (error) {
+      this.phoneAnswered.delete(key);
       this.setAskStatus(c, card, "expired");
       this.patch(c, this.waitingFor(c, null));
       throw error;
     }
-    this.setAskStatus(c, card, resolution === "allow-once" ? "allowed" : resolution === "always" ? "always" : resolution === "never" ? "never" : "denied");
+    const phone = this.phoneAnswered.get(key);
+    this.phoneAnswered.delete(key);
+    this.setAskStatus(c, card, resolution === "allow-once" ? "allowed" : resolution === "always" ? "always" : resolution === "never" ? "never" : "denied", phone);
     this.patch(c, { ...this.waitingFor(c, null), currentActivity: { kind: "tool", tool: toolEntry.name, detail: toolEntry.summary } });
     return resolution;
   }
@@ -1884,9 +2002,10 @@ export class Harness {
     return { awaitingUserResponse: this.ownAwaiting.get(c.key) ?? this.subagents.awaitingFor(c.agentId, c.sessionId) };
   }
 
-  private setAskStatus(c: Conversation, card: SendMessageEntry, status: LocalToolPermissionAsk["status"]): void {
+  /** `phone`: the paired phone that answered it, recorded on the card. */
+  private setAskStatus(c: Conversation, card: SendMessageEntry, status: LocalToolPermissionAsk["status"], phone?: PhoneAnswer["phone"]): void {
     if (card.message.type !== "local-tool-permission") return;
-    card.message = { ...card.message, ask: { ...card.message.ask, status } };
+    card.message = { ...card.message, ask: { ...card.message.ask, status, ...(phone != null ? { answeredFrom: { via: phone.via, number: phone.number, label: phone.label } } : {}) } };
     this.commit(c, card);
   }
 
@@ -1919,11 +2038,11 @@ export class Harness {
     return `${c.key}\u0000${key}`;
   }
 
-  private wait(c: Conversation, entryId: string, key: string, kind: Waiter["kind"], signal: AbortSignal): Promise<string> {
+  private wait(c: Conversation, entryId: string, key: string, kind: Waiter["kind"], signal: AbortSignal, permission?: Waiter["permission"]): Promise<string> {
     const waiterKey = this.waiterKey(c, key);
     return new Promise((resolve, reject) => {
       if (signal.aborted) return reject(new Interrupted());
-      this.waiters.set(waiterKey, { c, entryId, kind, resolve, reject });
+      this.waiters.set(waiterKey, { c, entryId, kind, ...(permission != null ? { permission } : {}), resolve, reject });
       signal.addEventListener("abort", () => {
         if (this.waiters.delete(waiterKey)) reject(new Interrupted());
       });
@@ -2468,7 +2587,7 @@ export class Harness {
       notice: (tone, text) => this.notice(c, run.turn, tone, text, held),
       setActivity: (activity) => this.patch(c, { currentActivity: activity ?? undefined }),
       setTodos: (todos) => this.saveTodos(c, todos),
-      requestApproval: (entry, ask) => this.requestPermission(c, run, entry.turn, entry.step, entry, ask),
+      requestApproval: (entry, ask) => this.requestPermission(c, run, entry.turn, entry.step, entry, { origin: "claude-code", action: ask.target }, ask),
       runAppTool: async (step, name, args) => {
         const call: ToolCall = { id: `app_${randomUUID()}`, type: "function", function: { name, arguments: JSON.stringify(args) } };
         const entry = this.recordToolCall(c, run.turn, step, call, "claude-code", held);
@@ -2696,6 +2815,19 @@ export class Harness {
       }
     }
   }
+}
+
+/**
+ * A cloud computer call as a phone is shown it, whole: a command's text as written (with any other
+ * arguments after it as JSON), or the tool's name and its arguments as JSON.
+ */
+function cloudAction(name: string, args: Record<string, unknown>): string {
+  if (name === "run_shell" && typeof args.command === "string") {
+    const { command, ...rest } = args;
+    return Object.keys(rest).length > 0 ? `${command}
+${JSON.stringify(rest)}` : command;
+  }
+  return `${name} ${JSON.stringify(args)}`;
 }
 
 function sanitizeToolName(name: string): string {

@@ -115,7 +115,7 @@ test("the code pairs the sender once", () => {
   assert.equal(owners.tryPair(PHONE, "000000"), false);
   assert.equal(owners.tryPair(PHONE, " 123 456 "), true); // spaces are fine
   assert.equal(owners.isOwner(PHONE), true);
-  assert.deepEqual(owners.list(), [{ chat: PHONE, number: "15550001", pairedAt: now, label: "+15550001" }]);
+  assert.deepEqual(owners.list(), [{ chat: PHONE, number: "15550001", pairedAt: now, label: "+15550001", approvals: false, pcApprovals: false }]);
   assert.equal(owners.pairing(), null);
   assert.equal(owners.tryPair(PHONE_2, "123456"), false); // used up
   assert.equal(owners.isOwner(PHONE_2), false);
@@ -124,7 +124,7 @@ test("a linked id pairs, is labelled by its last four digits, and is matched by 
   const owners = new Owners(file, null, clock, fixed(0.654321));
   owners.startPairing();
   assert.equal(owners.tryPair(LINKED, "654-321"), true);
-  assert.deepEqual(owners.list(), [{ chat: LINKED, number: "123456789012345", pairedAt: now, label: "Phone …2345" }]);
+  assert.deepEqual(owners.list(), [{ chat: LINKED, number: "123456789012345", pairedAt: now, label: "Phone …2345", approvals: false, pcApprovals: false }]);
   assert.equal(owners.isOwner(LINKED), true);
   assert.equal(owners.isOwner("123456789012345@s.whatsapp.net"), false);
   assert.equal(owners.isOwner("123456789012345"), false);
@@ -309,7 +309,7 @@ test("an owner listed twice on disk is kept once", () => {
   const good = { chat: PHONE, number: "15550001", pairedAt: 5, label: "+15550001" };
   writeSealed(file, null, { owners: [good, { ...good, label: "again" }], chats: { [PHONE]: { agentId: "a1", quietUntil: 1, lastInboundAt: 2 } }, ignored: 4 });
   const owners = new Owners(file, null, clock);
-  assert.deepEqual(owners.list(), [good]);
+  assert.deepEqual(owners.list(), [{ ...good, approvals: false, pcApprovals: false }]);
   assert.deepEqual(owners.chat(PHONE), { agentId: "a1", quietUntil: 1, lastInboundAt: 2 });
   assert.equal(owners.ignored(), 4);
 });
@@ -365,4 +365,60 @@ test("remove", () => {
   const again = new Owners(file, null, clock);
   assert.deepEqual(again.list(), []);
   assert.equal(again.chat(LINKED).agentId, null);
+});
+
+// ---- approvals from the phone ----
+
+test("approvals from the phone are off for a new owner and for one saved before the setting existed, and the setting survives a restart", () => {
+  // Saved by an older version: no `approvals` field.
+  writeSealed(file, null, { owners: [{ chat: PHONE, number: "15550001", pairedAt: 5, label: "+15550001" }], chats: {}, ignored: 0 });
+  const owners = new Owners(file, null, clock, fixed(0.123456));
+  assert.equal(owners.list()[0].approvals, false);
+  assert.equal(owners.approvesFromPhone(PHONE), false);
+  owners.startPairing();
+  assert.equal(owners.tryPair(PHONE_2, "123456"), true);
+  assert.equal(owners.list()[1].approvals, false, "a new owner starts with it off");
+
+  assert.equal(owners.setApprovals("15550002", true), true);
+  assert.equal(owners.approvesFromPhone(PHONE_2), true);
+  assert.equal(owners.approvesFromPhone(PHONE), false, "only that number's");
+  assert.equal(owners.setApprovals("15559999", true), false, "no owner has that number");
+  const again = new Owners(file, null, clock);
+  assert.deepEqual(
+    again.list().map((owner) => [owner.number, owner.approvals]),
+    [
+      ["15550001", false],
+      ["15550002", true],
+    ],
+  );
+  assert.equal(again.setApprovals("15550002", false), true);
+  assert.equal(new Owners(file, null, clock).approvesFromPhone(PHONE_2), false);
+});
+
+test("approvals of commands and file edits on this PC are off for a new owner and an older file, need the first switch, survive a restart, and go off with the first switch", () => {
+  writeSealed(file, null, { owners: [{ chat: PHONE, number: "15550001", pairedAt: 5, label: "+15550001", approvals: true }], chats: {}, ignored: 0 });
+  const owners = new Owners(file, null, clock, fixed(0.123456));
+  assert.equal(owners.list()[0].pcApprovals, false, "saved before the setting existed");
+  assert.equal(owners.approvesPcFromPhone(PHONE), false);
+  owners.startPairing();
+  assert.equal(owners.tryPair(PHONE_2, "123456"), true);
+  assert.equal(owners.list()[1].pcApprovals, false, "a new owner starts with it off");
+
+  assert.equal(owners.setPcApprovals("15550002", true), true);
+  assert.equal(owners.approvesPcFromPhone(PHONE_2), false, "not without the first switch");
+  assert.equal(owners.setApprovals("15550002", true), true);
+  assert.equal(owners.approvesPcFromPhone(PHONE_2), true);
+  assert.equal(owners.setPcApprovals("15559999", true), false, "no owner has that number");
+  assert.equal(new Owners(file, null, clock).approvesPcFromPhone(PHONE_2), true, "after a restart");
+
+  assert.equal(owners.setApprovals("15550002", false), true);
+  assert.equal(owners.list()[1].pcApprovals, false, "the first switch off turns the second off");
+  assert.equal(owners.setApprovals("15550002", true), true);
+  assert.equal(owners.approvesPcFromPhone(PHONE_2), false, "and turning the first back on leaves it off");
+  assert.equal(owners.approvesPcFromPhone(PHONE), false);
+});
+
+test("an owners file whose approvals field isn't true or false can't be read", () => {
+  writeSealed(file, null, { owners: [{ chat: PHONE, number: "15550001", pairedAt: 5, label: "+15550001", approvals: "yes" }], chats: {}, ignored: 0 });
+  assert.throws(() => new Owners(file, null, clock), SealedUnreadableError);
 });

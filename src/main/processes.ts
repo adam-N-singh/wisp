@@ -15,6 +15,7 @@ import { MessageChannelMain, type UtilityProcess, utilityProcess, type WebConten
 import { createPortPeer, mainPort, type PortPeer } from "../shared/rpc/transports";
 import { createEdgeClient } from "../shared/rpc/runtime";
 import { boxControlEdge, coordinatorMainEdge, type GatewayConnectionInfo } from "../shared/edges";
+import { BoxNumbers } from "./box-number";
 import type { RemoteBoxAddress } from "./remote-box";
 
 type Kind = "box" | "coordinator" | "local-exec";
@@ -58,6 +59,8 @@ export class ProcessHost {
   private renderers = new Map<string, WebContents>();
   private stopping = false;
   private remote: RemoteBoxAddress | null = null;
+  /** Numbers the box processes started here (localBox). */
+  private readonly boxNumbers = new BoxNumbers();
   boxControl: ReturnType<typeof createEdgeClient<typeof boxControlEdge>> | null = null;
   coordinatorMain: ReturnType<typeof createEdgeClient<typeof coordinatorMainEdge>> | null = null;
 
@@ -91,6 +94,14 @@ export class ProcessHost {
 
   get isRemote(): boolean {
     return this.remote != null;
+  }
+
+  /**
+   * The box process this app started on this PC, by its number (each start, restarts included, gets the
+   * next one); null with a remote box. What a phone may approve on this PC is tied to it (main/tool-approvals.ts).
+   */
+  get localBox(): number | null {
+    return this.boxNumbers.local(this.remote != null, this.children.has("box"));
   }
 
   async gatewayAddress(): Promise<GatewayConnectionInfo> {
@@ -190,6 +201,7 @@ export class ProcessHost {
     this.children.set(kind, { proc, peer });
 
     if (kind === "box") {
+      this.boxNumbers.started();
       this.boxPort = null;
       this.boxControl = createEdgeClient(boxControlEdge, peer.client);
       this.options.onBox(peer);
