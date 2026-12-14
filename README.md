@@ -110,6 +110,34 @@ speech APIs, with an API key:
   (from a recorder that can't make MP4) goes to OpenAI, because xAI doesn't list WebM. Replies are read aloud by the
   provider of the agent's voice.
 
+**When a model fails** (all providers but Claude Code, which runs its own loop):
+- Retries: a step that fails before it wrote anything (no reply text, reasoning or tool call) is sent again, the same
+  request, after 2, 8 and 30 seconds, or after the provider's `Retry-After` (capped at 2 minutes). Rate limits, a busy
+  provider, timeouts and dropped connections are retried; a refused sign-in, a bad request, a used-up plan or credit
+  balance, or a conversation too long for the model is not. A step that already wrote something is not retried.
+- The watchdog: a stream that sends nothing for 90 seconds before its first event, or goes silent for 120 seconds
+  after it, is ended and counts as a timeout. At high reasoning effort both limits are 300 seconds. Any sign of life
+  from the provider (a tool call's arguments arriving, reasoning without a summary, a keep-alive) counts, not only
+  text.
+- The fallback model: Settings → Models → **Fallback model** (app-wide, none by default) and each agent's own
+  **Fallback model** (its settings; **App default** uses the app's). When a step still fails after its retries and
+  the failure is one another model might not have, the fallback answers that step and the rest of the turn, with
+  retries of its own, and a notice says so. The next turn tries the agent's own model again. Claude Code can't be a
+  fallback, and an agent on Claude Code has none. Inside a group chat's room a member has 180 seconds, so a member
+  whose provider hangs runs out of time before its fallback is reached.
+- The loop guard: when an agent repeats the exact same tool call and it fails with the same error, the result warns
+  it from the 2nd failure; after the 4th, that call is not run again. A turn in which 3 calls were refused is stopped
+  ("Stopped: the agent kept repeating a step that fails."). A successful change (a write, a command) clears the
+  counts; reading, questions to you and todo list updates don't.
+
+**Settings → Usage** shows the tokens the agents' model steps used over the last 7, 30 or 90 days, as each provider
+reported them: totals, the share read from cache, and tables by bot, day, kind (chat, automations, subagents, …) and
+model, with the most used tools. Each attempt is a step: a retried attempt counts as a step of its own, and an attempt
+that failed before the provider reported its tokens isn't counted. Summaries of long conversations count under the
+Compaction kind, as the model that wrote them reported them; the helper model's other background work and Claude Code
+turns aren't counted. The log is one JSON line per step (counts, names and times; never message text or tool
+arguments) under `<dataDir>/usage/`, one file per month. It grows by month and is never pruned.
+
 Subscription plans and the rules that apply:
 - **ChatGPT**: OpenAI documents Sign in with ChatGPT plan usage for open-source and locally hosted apps; the app follows
   its UI rules ("Continue with ChatGPT", a one-time "You're using your ChatGPT plan" notice, "Using ChatGPT plan ·
@@ -190,7 +218,7 @@ Other scripts:
 | `npm test` | Unit tests: RPC framework, box store and harness, skills (SKILL.md parsing and imports, the store, the harness and Claude Code engine using them, scheduled runs, a gateway round-trip with the mock model), memory (the store, the rules and budget, the prompt, the tools and review, a scripted model, Claude Code's bridge, a gateway round-trip with the mock model through Start fresh conversation), message search (across agents and in one conversation with paging, hidden agents in the roster, automation edits), voice (who transcribes and speaks, xAI's and OpenAI's speech requests against a fake speech server with word timings, language hints and refusals, replies as speakable text in parts, voice memos in the harness and through the gateway with the mock model, a recording uploaded once to a remote box, the web-permission rules), message actions (reactions and Good / Bad votes stored on the entry, sent as ordered `updated` events and kept across a restart, out of the model's conversation; reply quotes in the model's prompt), visualizations (the box tool, its store and `/media`, the frame's document), documents (titles from the first heading, card excerpts, both read in one pass over 256 KB lines built to backtrack, edits that must match once, the note on the user's next message; the page store with each revision's Markdown by hash, a restart, the oldest revisions dropped and Markdown no page names deleted, also with the agent; stale revisions refused, a whole new text refused without its base revision, restore; the tools posting a card and updating it in place, also after Start fresh conversation, and an `editable` event when the run that wrote a page ends; Claude Code's bridge; through the gateway with a scripted model: read-only while the agent writes, the 409s, the Library, revisions, restore, delete and `page-changed` events), canvases (frame addresses with the theme first, the shell with its link guard; the link gate: only http, https, mailto and tel, only within a second of a click or key, one link per click; WebRTC taken out of a frame by a copy of the preload's function, and both shells' Trusted Types policy and default policy; a write refused over a revision the user restored unless it names it; title and card text read in one pass (256 KB of openers that never close in milliseconds) and the same as before, an oversized write's activity line not read for a title; link requests heard twice a second and refusals logged once a minute; pointer lock for a canvas's own frame only; the stage store never going back to an older revision when an event overtakes a read or a restore, against a fake gateway; HTML kept by hash as `.html`, revisions, restore as the user's, renames without a revision, a restart; `write_canvas` and `read_canvas` with their results, the 256 KB cap and refusals; Claude Code's bridge; against a box server: the token on `GET /pages`, main's frames with their headers read from it, a second write as revision 2, rename, the Library, restore and delete; 499 and 422), the full conversation outline (what each kind of entry shows, without tool arguments, output or replay state; an event only when an item is new or changed; new items put in their place; a gateway round-trip with the mock model: thinking, replies and tool calls done and failed, kept live by events, each call's detail on request, `/echo`, Start fresh conversation), model adapters (Chat Completions, Responses incl. the ChatGPT plan route and xAI, Anthropic; each provider's web search: request shapes, search activity, citations, replay, `pause_turn`, refused tools) against local fake servers, Sign in with ChatGPT against a fake auth server, remote MCP servers (Streamable HTTP, OAuth discovery, registration, PKCE, refresh, a tool call through the approval card, the hand-off to a remote box) against a fake MCP server and a fake authorization server, Connect Apps (every catalog entry checked, fields filled into addresses and headers, apps and more accounts added through the gateway against fake MCP servers, renames, a new token, removal, replies and events in order, switched-off tools kept from the model and from Claude Code, app instructions in the prompt only while the app's tools are on), bot templates (the format and its checks, hidden characters taken out, an agent made into versions and a new agent made from one through the gateway with the same skills, routines and memories, publishing and the tokenless `/t/` link, imports that report what they skip, routines that don't run until switched on, main's fetcher, every starter in the gallery and its listing), background commands (real processes started into their log, awaited for a line of output and to their end, stopped with every process they started, a command past its timeout kept running; a restarted daemon marking what it can't see as lost; the box's registry, the hidden message and wake when one ends unseen, none after a stop or an await, lost tasks after a restart of the box or the PC, the cloud computer's against a fake sandbox, the Ended list and Stop all, and a remote box whose PC drops and reconnects), subagents (a child's own session, prompt-only conversation, fewer tools and an explore child's read-only ones, refusals with why; a foreground reply cut to about 8k characters as the call's result; a background one as an Async task with its progress, its end waking the parent and Stop telling it without; 3 per agent and 6 in the box, 25 steps, a token budget from usage events; approval cards copied into the parent's chat and answered on the child's entry, through a group chat's room too, a background one failing them unless the agent lets it ask; deleting a thread, a group chat or the agent deletes its children and drops their notes, as Start fresh does; the parent's interrupt stopping a foreground child only; aborted after a restart, a background one's parent told; Claude Code's own subagents routed into a conversation of their own with their approvals still settling; the gateway's `readSubagents` and a subagent's outline), task threads (the fork's hidden copy of the chat, capped at what the model reads, and the prompt cache; the thread's own run, approvals, questions and todos; the card following rename, pin, unread replies and Mark as finished, and what the chat is told; a thread's background commands, also after it is deleted; deleting a thread or its agent, and Start fresh; the gateway's thread methods and their refusals; Read aloud in a thread), plugin marketplaces (sources however they're written, the marketplace and plugin formats with what isn't supported, GitHub archives read entry by entry with links, escapes and long names; through the gateway against a fake GitHub: a marketplace indexed and pinned, plugins reviewed, refused without the review or with a stale one, installed with their values and a server that runs only once confirmed, without the box's keys in its environment, read-only plugin skills without their hidden characters, run and copied, a second plugin with an installed one's name refused, a plugin in its own repository read on demand, a restart, an update's review (the version, a skill changed with a hidden message cleaned out, one added and one removed, with their texts, and its other files), a refresh that never moves an installed plugin, an update that asks again when its command changes, uninstall, a marketplace added by its link, removal; `renames` chains followed to a listed plugin or null, loops and dead ends skipped; a plugin turned off with its server stopped, its skills gone and its values and server settings kept, also across a restart, and back on, its server shown off (`pluginOff`) with its own switch refused meanwhile; a renamed plugin moved with its server id, settings, data and skills, a removed one kept until the user confirms only it; the daily check on a moved clock: not before a day, only head commits when nothing moved, a marketplace with nothing installed left alone, newer files marked for a plugin in the repository and one in its own without installing or re-indexing, its scratch folder gone, then Refresh and the update as before; a change to a plugin's servers alone, at the same commit, marked and then read as an update that asks again), the composer's `/` menu (a plugin's skill as `/<plugin>:<skill>`, matched and run with the colon or a dash; with the colon only the plugin's skill, never an own skill that folds to it, also through `load_skill`; a new or renamed own skill refused a plugin's command, also while the plugin is turned off, and one that had it first kept while edited), plugin files at startup (nothing deleted when `plugins.json` is unreadable, missing or has an entry that fails its checks; an old commit folder deleted only when no MCP server runs from it; `plugin-data/` never), line diffs (the changed middle of a long text, unchanged runs folded, too-long changes refused), updates (a check, the download and its progress, ready and announced once, kept ready through later checks and failures unless a newer version turns up, one check at a time, the automatic schedule switched off and on, short error lines, nothing in a development build), the agent browser (snapshots of an accessibility tree with refs, secret fields left out, refs kept until the page navigates, same-origin frames read in their place with refs that name their frame and other frames named but unread, fields holding a value described first wherever they are and one left undescribed showing no value, window places kept per agent and dropped when no screen shows them, the untrusted-content wrapper, which addresses open, keys, secret fields, how the policy rates clicks, typing and keys, site grants and denials, what an approval card shows, an approval not carrying over to a changed page and carrying over once to a call resent with the user's answer; in the harness, a question card for a tool that asks the user, one approval across a hand-over, and a call while the PC is offline), the vault (values sealed, an unreadable vault.json never written over, password exports, site matching, `vault_list` value-free, fills refused on the wrong origin or into a frame, the card always asking, approvals spent once and bound to the tab, document and fields shown, what a fill reports and logs (skipped dropdowns, interruptions, maybe-filled fields), list boxes and role overrides masked, over-long import rows reported, masking in snapshots, values blanked as forms and scripts encode them and on the clipboard, clipboard chords, screenshot regions found by value, frame worlds dropped on navigation, the audit chain and its sealed head, a torn last line recovered), the Claude Code engine against a fake CLI, the MCP bridge, cloud tools, cron, command classifiers, permission policy, the standalone box server (settings, TLS, tokens, admin, gateway round-trip, uploads, ChatGPT refresh, time zones) |
 | `npm run test:e2e` | Build, then drive the real app with Playwright, the mock model and a local fake OpenAI-compatible endpoint. Screenshots go to `test/e2e/screenshots/`; one of them captures your actual screen |
 | `npm run test:e2e:remote` | Build, start the standalone box server on loopback, and switch the real app to it (prompt, a PC tool call, an image upload, a background command on the PC stopped from Async tasks, the agent browser on a local test page, a vault fill on this PC with no value on the server, a canvas kept on the server and run on this PC's stage, switching back) |
-| `npm run build:box-server` / `npm run box-server` | Build only the standalone box server and the Claude Code bridge; run it (`--help` lists its settings) |
+| `npm run build:box-server` / `npm run box-server` | Build only the standalone box server, the Claude Code bridge and the WhatsApp worker; run it (`--help` lists its settings) |
 | `npm run package` | Production build (minified, `NODE_ENV=production`), then a Windows NSIS installer via electron-builder in `release/`, with the `latest.yml` and blockmap updates use; nothing is uploaded. It isn't code-signed, so Windows SmartScreen asks once: **More info → Run anyway** |
 | `npm run release` | The same, then uploads the installer, blockmap and `latest.yml` to a draft GitHub release (needs `GH_TOKEN`; see [Installer and updates](#installer-and-updates)) |
 
@@ -220,6 +248,143 @@ To publish a release:
 4. Publish the draft on GitHub. Installed copies pick it up on their next check; drafts and pre-releases are skipped.
 
 The repository and its releases must be public, as installed copies read them without a token.
+
+## WhatsApp
+
+You can reach your bots from your phone over WhatsApp: the box links a WhatsApp account as a linked device, as
+WhatsApp Web does, and a message from a phone you paired goes to a bot as if typed in the app. The bot's reply comes
+back in the same chat.
+
+This uses WhatsApp's linked-devices feature through an unofficial library ([Baileys](https://github.com/WhiskeySockets/Baileys)).
+WhatsApp can restrict accounts that use unofficial clients, and an update on their side can break it. A separate
+number for your bots limits the risk.
+
+**Link and pair** in Settings → Reach:
+- Pick the number your bots use: **A separate number for my bots** (recommended; you message it from your own phone)
+  or **My own number** (you message yourself). Then **Link WhatsApp** and scan the code with WhatsApp on the phone
+  that has that number: Settings → Linked devices → Link a device.
+- **Add my phone** shows a six-digit code that works for 10 minutes. Send it from your phone to the bot's number, or
+  with your own number in your chat with yourself. Five wrong codes cancel it. Paired phones are listed with
+  **Remove**.
+- With a [remote box](#remote-box), all of this runs on the server: the code to scan is made there and shown in the
+  app, and the bots answer while this PC is off.
+- Don't link the same WhatsApp account on this PC and on a box server at once: both would answer.
+- **Reset…** (shown when the channel is in an error, such as saved files this PC can't open) starts over: it forgets
+  the linked account and every paired phone. A reset, or an unlink while WhatsApp isn't connected, doesn't remove the
+  device from WhatsApp's own Linked devices list, so remove it there.
+
+**From the phone**: `/bots` lists your bots, `/bot <name>` switches bot, `/status` says what the current bot is doing,
+`/stop` stops it, `/new` starts a fresh conversation, `/compact` summarises earlier messages, `/quiet 2h` sends no
+unasked messages for a while (`/quiet off` ends it) and `/help` lists these. A bot's own skill runs as `/<skill>`, as
+in the app. Anything else is a message to the current bot.
+
+**What the phone is told**: for a turn with a message from the phone in it, the bot's reply, a line when it couldn't
+finish, its questions (with numbered options; reply with a number or your own words) and its approval notices. A turn
+started in the app sends the phone nothing (no reply, question, approval notice, typing or failure line), unless a
+message from the phone joins it, which makes it the phone's. The questions and approval notices of a turn no one
+started in the app (an automation's or scheduled skill's, one a background command's end started, a task thread's) go
+to every paired phone that isn't `/quiet`, and `/status` says only that a bot waits for an answer in the app when its
+app-started turn waits. Retries, the switch to a fallback model and summarising are shown only in the app. An automation's or scheduled skill's result goes to the phone when its
+editor's **Send the result to** says This app and my phone (it always goes to the app); that choice shows when a phone
+is paired, or when the result is already set to go to one.
+
+**Approvals**: an approval notice says what the bot wants to do and where. By default you answer it in the app (or
+send `/stop`). **Approve from this phone**, a switch under each paired phone in Settings → Reach (off until you turn
+it on; no message from a phone changes it), lets that phone answer some requests: their notice ends with
+`Reply "yes 4821" to allow it once, or "no 4821" to refuse.` Only that exact reply, from the chat the code was sent
+to, answers; a plain "yes" is a message to the bot, as before. While approvals are on, a message that is exactly
+"yes" or "no" followed by four digits is read as an answer and never reaches the bot. A phone can only allow once or
+refuse, never **Always allow** or **Never**, and the card in the app then says which phone answered.
+- What a phone can approve: a tool of an MCP server connected by an `https://` address on the internet (not
+  `localhost`, a private, link-local or other reserved address, a name without a dot, or a name such as `*.ts.net` or
+  `*.nip.io` that points back at a PC or a network, which may be on your PC or your network), and an action on the
+  [cloud computer](#cloud-computer) asked with "Ask before running commands" on. The box settles both; neither tool
+  runs on your PC. The app can't rate how risky a connected app's tool is, so the phone is shown the tool's name and
+  all of its arguments instead, and a command on the cloud computer in full. The address is judged as written: the
+  app doesn't look up what a name resolves to, and doesn't stop the server redirecting the call to another address.
+- What the phone is shown is the whole action, never cut short and as it reads: one longer than 600 characters,
+  holding ```` ``` ```` or any character other than plain ASCII letters, digits, punctuation, spaces, tabs and line
+  breaks, or with more than 20 line breaks or a run of more than 40 spaces, gets no code, and its notice says to
+  approve it in the app. The app on this PC checks the same rule again before it lets a phone's answer run anything
+  here.
+- Commands and file edits on this PC, only with the box on this PC: a second switch, **Also approve commands and file
+  edits on this PC** (shown only while the box runs on this PC, usable only with the first one on, off until you turn
+  it on), lets the phone allow once or refuse these, and nothing else:
+  - one of these commands, alone, with only these flags and with paths inside the bot's folder (no `..`, no folder or
+    name starting with a dot, no drive or full path):
+    - bash: `ls` (`-l -a -la -al -1 -h`), `cat`, `head` and `tail` (`-n N` or `-N`), `wc` (`-l -w -c`),
+      `mkdir` (`-p`), and `cp` of one file;
+    - PowerShell: `Get-ChildItem`, `ls`, `dir`, `gci` (`-Force -Name -File -Directory`), `Get-Content`,
+      `cat`, `gc`, `type` (`-TotalCount N -Tail N -Raw`), `Test-Path`, `Select-String` or `sls` (`-Pattern` with
+      one quoted text, `-Path` and `-SimpleMatch`, which it must have, and `-CaseSensitive`), `New-Item -ItemType
+      Directory` with one folder, and `Copy-Item`, `cp`, `copy`, `cpi` of one file;
+    - a listing shows one folder, never the folders inside it; a folder made is never named `objects`, `refs` or
+      `hooks`; and a file is copied only where a write may go;
+  - a write or an edit of a document or a note in the bot's folder: a file whose name ends in `.md`, `.txt`, `.csv`,
+    `.tsv` or `.log`, but not `CMakeLists.txt`, not a `.txt` file with `requirements` or `constraints` in its name or in
+    a folder of that name, and not a `.md` file a coding agent reads as its instructions: one whose name before its
+    first dot is, in any case, `agent`, `agents`, `claude`, `gemini`, `qwen`, `warp`, `crush`, `conventions`,
+    `copilot-instructions` or `cursorrules` (such as `CLAUDE.md` or `AGENTS.override.md`); with no folder or name
+    starting with a dot, not a device name such as `CON`, and not a file with a second name (a hard link). The phone
+    sees the file's path, not what is written. A note that another file pulls in, for example by an import line in an
+    agent's instruction file, isn't covered: the phone may still be offered a write to it.
+
+  The command runs in the bot's folder or a folder in it (shown before the command, as `in docs: …`), never in the
+  background: one still running at its timeout is stopped, not left running. A folder that is a link or junction out
+  of the bot's folder is followed before every check. The daemon checks the request again when the answer comes and
+  refuses it if it no longer qualifies. The check and the run are separate moments, so another program on the PC
+  changing a file or a folder between them isn't covered. The phone is shown the same text as the card in the app,
+  from the PC's daemon, in full under the rule above. The daemon runs it only if the app on this PC confirms that a
+  phone allowed exactly that request, shown that text, while the same box process it started runs on this PC; a
+  remote box can't get that, so with a remote box a phone still can't approve anything on your PC. Turning the second
+  switch off kills its codes, as do the events below.
+- What stays on the PC: everything else on your PC (every command and file write not described above, the agent
+  browser, screenshots, the clipboard, Always allow), every PC request with a remote box, vault fills, tools of MCP
+  servers the box starts as programs (plugin servers included: with the box on this PC they run on it), MCP servers
+  at a local address or over plain `http://`, Claude Code's own prompts, requests rated high risk, and requests in a
+  task thread, a group chat or from a subagent. A turn started in the app (an automation's **Run now** included) sends
+  the phone nothing, so no code either.
+- A code is four random digits, made for one request and one chat, never logged or saved. It stops working once it
+  is used, when the request is answered in the app or its turn ends, when the switch is turned off, the phone is
+  removed, WhatsApp is unlinked or reset, or after 10 minutes; a reply with it is then told the request is no longer
+  waiting. Three wrong codes from one chat close the requests its codes were for to every phone (the app still
+  answers them); that chat is told, and so, once, is each other chat that held a code for them. A reply sent more
+  than 10 minutes before WhatsApp reconnected never answers. A photo's or a file's caption that is such a reply
+  answers as the reply would; a voice note is never read for a code. A bot's message that reads as such a reply is
+  never sent to a phone.
+- The risk: with the switch on, whoever holds that unlocked phone or takes over that WhatsApp account can approve
+  those actions; with the second switch on too, that includes running commands on this PC. With your own number,
+  every device linked to that WhatsApp account (WhatsApp Web, the desktop app, a tablet) can answer too. Turn it on
+  only for a phone you keep locked.
+
+**What is read and kept**:
+- Like WhatsApp Web, the linked device receives every message to the linked account, groups included. Only messages
+  from a paired phone are passed to your bots; with your own number, only your chat with yourself is. Everything
+  else is dropped without being stored or logged, and gets no reply. With a separate number, a one-to-one message
+  that is not from a paired phone is counted ("Messages ignored"); with your own number, a message in your chat with
+  yourself before a phone is paired is. Messages older than ten minutes, reactions, edits and everything else dropped
+  are not counted.
+- Because the device receives all of it, the saved session also holds WhatsApp's protocol keys and identifiers for
+  the account's contacts and groups (no message content).
+- From a paired phone: text, photos and documents up to 20 MB, and voice notes, which are transcribed (by a connected
+  provider that can) and given to the bot as a voice memo. The files are saved, not encrypted, in the box's
+  `attachments/` folder, with the files you attach in the app.
+- Messages sent more than 10 minutes before WhatsApp reconnected are not acted on; the phone is told how many.
+
+**Where the session is kept**: the box keeps the linked session and the paired phones in `channels/` in its data
+folder. The saved session is a working login for the linked device: anyone who gets these files can use WhatsApp as
+that device, reading new messages to the account and sending as it, until the device is removed under Linked devices
+in WhatsApp. Only the box on this PC encrypts them at rest, with a key kept in the app's secret store. On a box
+server they are owner-only files (mode 600) in the data volume, not encrypted. When no keyring (GNOME Keyring or
+KWallet) is available at launch on Linux, Electron's `safeStorage` reports encryption as unavailable, so no key is
+made and the files are saved unencrypted, as on a box server. Either way, keep the data folder or volume private, and
+back it up as you do the rest. If a saved key can no longer be read later (a locked or missing keyring, or the data
+folder moved to another user or PC), Reach shows that the saved files can't be opened on this PC, and **Reset…**
+starts over.
+
+**Unlink** in Settings → Reach logs the device out, so WhatsApp removes it from Linked devices, and deletes the
+session. Paired phones are kept for the next link. Removing the device from the phone's Linked devices list works
+too: the box deletes the session and Reach shows WhatsApp as not linked.
 
 ## What you can do
 
@@ -276,7 +441,7 @@ The repository and its releases must be public, as installed copies read them wi
     answers. A document or canvas card in the thread opens the page beside the thread, whose message box writes to the
     thread.
   - The thread is named after the message's first line. Only a message in the chat starts one, and not one whose turn
-    is more than the model reads at once (a 400k-character budget), which would leave the thread with nothing. The
+    is more than the model reads at once (about 90% of its context window), which would leave the thread with nothing. The
     chat gets the thread's card, which opens it and says how it is: working, **Needs attention** (an approval or a
     question waits there), the new reply you haven't seen, or **Done**. Each open (or pinned) thread is a row of its own
     under its bot in the sidebar ("Open task {name}", with ", new reply" or ", needs attention"), and the details
@@ -297,6 +462,28 @@ The repository and its releases must be public, as installed copies read them wi
     (the bot's threads) and the chat's `task-changed` entries; the box's side is `src/box/threads.ts`. Threads open
     in the chat's place only: there's no side-by-side layout, nor threads in group chats, a thread of a thread, or a
     thread's tab in the full conversation. Find in chat and Show full conversation are the chat's.
+- **Long conversations**: When a conversation nears its model's limit, old tool output is trimmed first: a long
+  result (or one with an image) from earlier in the conversation is sent as a short stub. When that isn't enough,
+  earlier messages are summarised, and the model reads the summary and the newest messages in their place. The chat
+  still shows every message.
+  - The summary is the helper model's (Settings → Models). It reads at most 60% of its own context window, so a
+    helper with a smaller window than the bot's summarises from less: it reads the newest of the earlier messages,
+    and is still given the first line of every earlier request it can't read. When the helper can't be reached,
+    those first lines are the summary until it can.
+  - On a turn that ran on the fallback model, the conversation is cut to fit the fallback's window.
+  - The chat shows **Older tool output trimmed** where the stubs start, and **Earlier messages summarised** above
+    the first message the model still reads in full, which opens to the summary.
+  - `/compact` summarises on request. It says **Nothing to compact yet.** when the conversation is too short,
+    **Nothing new to compact.** when nothing was said since the last summary, and **Wait until the agent has
+    finished.** during a turn. A bot on Claude Code keeps its own context, so `/compact` says there's nothing to
+    compact.
+  - From 40% use, a thin bar under the message box, labelled **Context 62%** (say), shows how full the model's
+    context was at the last request; its tooltip gives the window. It changes after each compaction, and when the
+    bot's model or a model's window changes. A bot on Claude Code has none.
+  - A model the app doesn't know is taken to have 128,000 tokens; the custom endpoint's card in Settings → Models
+    has a **Context window (tokens)** field for its real size, from 16,000 to 10,000,000. Below 16,000 the system
+    prompt, the tools, the newest messages and a summary leave no room to work in, so a smaller size saved earlier
+    is treated as not set. The gateway method is `compactConversation`.
 - **Full conversation**: **Show full conversation**, in an agent's actions menu, behind the outline button in the
   conversation's header, or in the palette, opens an outline of the whole conversation in order: your
   messages, the model's thinking, the replies, the cards the agent posted (questions, approvals, visualizations) and
@@ -559,6 +746,11 @@ The repository and its releases must be public, as installed copies read them wi
 - **Agent tools in the box**: todo list, questions back to you (answered inline), web fetch, scheduling its own automations, documents, canvases.
 - **Approvals**: risky actions show a card with **Allow once / Always allow … / Deny / Never** (a vault fill's has **Allow once / Deny** only). Remembered decisions are listed in Settings → Permissions.
 - **Automations**: cron schedules per agent (presets or raw cron), run now, edit, enable/disable.
+  An automation whose time passed while the app was closed is skipped and shown as missed, unless it is more recent
+  than half its interval (2 minutes to 2 hours) or has **Catch up missed runs** on. With **Catch up missed runs** on
+  (an automation's or a scheduled skill's own switch, off by default), a run however late fires once when the app is
+  back, instead of being recorded as missed. Nothing runs or is marked missed until the box has its model settings. A
+  run whose turn fails is recorded as an error with what went wrong; a missed run shows the time it was due.
 - **Skills**: named Markdown instructions each agent keeps, in the agent's **Skills** tab
   (**Ctrl+Shift+W**). Create and edit them, import a SKILL.md or any Markdown by pasting it or from a link (GitHub file,
   skill-folder and gist links fetch the raw file), run one now, or run it on a cron schedule.
@@ -577,11 +769,15 @@ The repository and its releases must be public, as installed copies read them wi
   **Open memory** lists the memories to add, edit and delete. **Import memory** sends the agent notes you paste (or
   what another assistant remembers about you, using the prompt shown there to ask it), and the agent saves what's
   worth keeping.
-  - The agent's system prompt lists its memories with their ids and dates, read when a turn starts, plus guidance on
-    what to keep: facts about you and your work, your preferences, and how you like work done, but no secrets. The
-    agent saves, rewrites and forgets memories with `save_memory`, `update_memory` and `forget_memory`. Claude Code
-    agents get the same list and tools through the bridge. With the mock model, the message `/system` shows the
-    prompt.
+  - The agent's system prompt lists its memories with their ids and dates, taken when the conversation starts, plus
+    guidance on what to keep: facts about you and your work, your preferences, and how you like work done, but no
+    secrets. The agent saves, rewrites and forgets memories with `save_memory`, `update_memory` and `forget_memory`.
+    Claude Code agents get the same list and tools through the bridge. With the mock model, the message `/system`
+    shows the prompt.
+  - For a bot on one of the app's own models, a conversation's instructions are fixed when it starts. A memory or skill
+    that changes later reaches the bot as a short note on your next message, and joins the instructions when you start
+    fresh. A memory you delete or edit yourself (or one you reject in review) takes effect on your next message: the bot
+    is no longer sent its old text. A bot on the Claude Code engine sees every change at once.
   - **Review before saving** (per agent) holds what the agent saves, changes or forgets until you **Approve** or
     **Reject** it. A dot on the Overview tab shows that something waits.
   - A memory is one line of up to 500 characters, and an agent keeps up to 100 memories and 8,000 characters in all,
@@ -765,8 +961,9 @@ takes its messages from the group only, never from `deliverMessage`), each task 
 starts with a hidden copy of the chat up to its message (entries marked `inherited`; see Task threads above), and each
 subagent a `task:<subagentId>:<parent>` one (see Subagents).
 - Each session has its own run, pending question or approval, todos, Claude Code session and turn numbers, and its own
-  transcript: `sessions/<agentId>/<session>.jsonl`, with `:` written as `~`, beside `<session>.todos.json` and an
-  `index.json` of what else it keeps. Its events are stamped in a replica of their own,
+  transcript: `sessions/<agentId>/<session>.jsonl`, with `:` written as `~`, beside `<session>.todos.json`, the
+  system prompt and tools its conversation is sent in `<session>.prompt.json` (the main session's is
+  `main.prompt.json`), and an `index.json` of what else it keeps. Its events are stamped in a replica of their own,
   `transcript:<agentId>\0<sessionId>`, so a client tells them apart by the stamp. Memory, skills, apps, the workspace
   and the computer are the agent's.
 - Two sessions of one agent run at the same time. The roster row's live state (what it's doing, whether it waits for
@@ -800,18 +997,142 @@ permission has one of these modes:
 
 | Mode | Behavior |
 | --- | --- |
-| `guarded` (default for shell and files) | Runs read-only commands, plus reads and writes inside the agent's own workspace; asks for everything else, including reads elsewhere |
+| `guarded` (default for shell and files) | Runs the plain reads listed under **Commands**, plus file reads and writes inside the agent's own workspace; asks for everything else, including reads elsewhere |
 | `trusted` | Never asks, except for dangerous commands |
 | `ask_always` | Asks every time unless a remembered decision covers the action |
 | `blocked` | Refuses |
 
+"Inside the workspace" means inside it once links are followed: a path that leads out through a symbolic link, a
+junction or an 8.3 short name asks like any path outside it, and so does one that can't be followed (a link that
+leads nowhere or round in a loop, a folder that can't be read). A remembered "always allow" for a folder covers
+only what is really inside that folder; a remembered "never" covers what is inside it as written or once links are
+followed. A write to a file that has a second hard link asks, since that file may also be one elsewhere; a read of
+such a file is left as it is and runs without asking when it is in the workspace. A search in the workspace skips a
+link that leads out of it.
+
 **Commands**
 
-Shell commands are parsed (tree-sitter-bash, or a PowerShell splitter) and rated `read-only`, `mutating`, `unknown`
-or `dangerous`:
+Shell commands are parsed (tree-sitter-bash, or a PowerShell splitter) and rated `read-only`, `mutating` or
+`dangerous`:
+- **What runs without asking** under `guarded` is a short list of plain reads inside the agent's workspace, and git
+  in an ordinary repository (below). **Everything else asks.** A command is read-only only when the classifier finds
+  nothing in it that runs or writes *and* it passes a read gate (`local-exec/read-gate.ts`), one table both shells
+  use:
+  - the text is printable ASCII, line breaks and tabs only, without `` ` `` `#` `$` `( )` `{ }` `< >` `!` `@`, a
+    lone `&` or a line continued with a backslash (and, in bash, no backslash at all); `~` and `^` only in git's
+    revision words (`HEAD~1`, `main^`), `%` only in bash `date`'s `+FORMAT` and `[ ]` only in bash `jq`'s quoted
+    filter; each word is plain or one whole quoted literal;
+  - simple commands joined only by `|`, `&&`, `;` or a line break, with no redirection, assignment or subshell. In
+    bash a leading `LC_*`, `LANG`, `TZ`, `NO_COLOR`, `FORCE_COLOR`, `COLUMNS` or `LINES` with a plain, unquoted
+    value that names no path (no `/` or `\`, not starting with a dot, so `TZ=Europe/London` asks) is rated as the
+    command it prefixes (`LC_ALL=C sort f` is a read), and when such a line asks no "always" is offered for it;
+    any other assignment, or one alone, asks;
+  - in PowerShell a pipeline is checked as a whole: only its first stage may name a path, and the stages after it
+    may only be `Select-Object`, `Sort-Object`, `Measure-Object`, `Format-Table`, `Format-List` or a simple
+    `Where-Object` (and their aliases), or `Select-String` with a pattern and no path (`-Pattern foo`, or just `foo`)
+    after `Get-Content` of a checked file. In bash no program on the list reads file names from what is piped into
+    it;
+  - each program by its exact name (no path), with only the flags its entry lists, written in full;
+  - each path relative, without `..`, a leading `-` or a `:`, a `*` or `?` only after a folder (`src/*.ts`, where
+    no match may be a credential file or a link out), inside the workspace once links are followed and not a
+    credential store; with no path, the command must run in the workspace.
+
+  The bash programs are `ls`, `cat`, `head`, `tail` (not `-f`), `wc`, `grep`, `rg` (not `--pre`, `--hostname-bin`,
+  `--search-zip`, `-f` or `--ignore-file`), `find` (only `-name`, `-iname`, `-type`, `-maxdepth`, `-mindepth`,
+  `-path`, `-size`, `-mtime`, `-newer`, `-print`), `sort` (not `-o`, `-T`, `--compress-program`, `--files0-from`),
+  `uniq` of one file, `cut`, `tr`, `diff` of two files that are there as regular files (not folders or links),
+  `stat`, `du`, `file`, `tree` (not `-o`), `basename`, `dirname`, `realpath`, `pwd`, `echo` and `printf` (not
+  `-v`), `true`, `date` (not `-s`; one `+FORMAT` of letters, digits, `%` and `: ._/-`), `whoami`, `hostname`
+  alone, `uname`, `which`, `sed` only as `sed -n Np` or `sed -n N,Mp` of one file, and `jq` only with `-r`, `-c`
+  or `-S` and a filter that picks fields and indexes (`.`, `.name`, `.a.b`, `.[0]`, `.a[1].b`) of one file.
+  `grep -r` and `rg` search every file in the folders they are given (or the current one when given none), and
+  `Select-String` does in a folder it is given, so the walk is made first and the command asks if it finds a
+  credential file's name, a link or junction, more than 5,000 entries or a folder more than 12 levels down; `.git`
+  and `node_modules` are named but not entered. `-Filter` takes only `*.ext` or a plain name. The PowerShell
+  commands are `Get-ChildItem` (not `-Recurse`), `Get-Content` (not `-Wait`), `Select-String`, `Test-Path`,
+  `Get-Item`, `Get-Location`, `Get-Date` alone, `Measure-Object`, `Select-Object` (`-First`, `-Last`, `-Property`),
+  `Sort-Object` (`-Property`, `-Descending`), `Format-Table`, `Format-List`, `Write-Output`, `Resolve-Path`,
+  `Split-Path`, `Join-Path`, `Where-Object <property> -eq|-ne|-gt|-lt|-like|-match <literal>`, and their usual
+  aliases, plus `ipconfig` alone or with `/all`, `whoami` alone and `hostname` alone.
+  git (either shell) reads with `status`, `log`, `diff`, `show`, `branch` listing, `rev-parse`, `ls-files`,
+  `blame`, `describe`, `shortlog -sn`, `tag` listing, `remote -v`, `remote show -n` and `stash list`, each with
+  its own short list of flags and only `--no-pager` before the subcommand; a revision may end in `~N` and `^N`
+  steps of up to three digits. Other `sed` and `jq`, `awk`, `yq`, `xxd`, `less`, `more`, `man`, `env`, `xargs`,
+  `tee`, `test`, `fd`, the package managers (`npm ls` included), `Get-ChildItem -Recurse`, `grep -R`,
+  `Get-Clipboard` and the network lookups (`ping`, `nslookup`, `dig`, `host`) aren't on the list, so they ask.
+  Reads are checked when the call is planned: a file that changes between the check and the run isn't covered.
+- Never read-only besides: a program named by its path (`./ls`), a variable assignment (`X=1 cmd`, or `PATH=…`
+  alone), a command run through a wrapper (`nice`, `timeout`, `command` and the like, rated as the command inside);
+  on PowerShell a script block, a .NET or method call, `New-Object`, a subexpression, the call operator `&`,
+  dot-sourcing and `ForEach-Object`. What is inside braces and parentheses, and the value of an assignment, is rated
+  as a command too. A PowerShell command with a backtick, a `#` or a character outside ASCII is never trusted as
+  split: it is at least mutating, never offered to a phone, and no "always" is offered for it. Nor is one offered
+  for a command that doesn't start with a plain program name (`$r = …`, `(…)`, `& …`, a quote) or that runs more
+  than one program.
+- The programs this list trusts are the ones on your PATH, and your own shell settings stay trusted: the list
+  checks what a command asks a program to do, not which program answers to the name.
+- A git command rated read-only also needs a repository that can't make git run a program, since git takes settings
+  from the repository it finds and the agent can write them (`core.fsmonitor`, `core.pager`, diff and filter
+  drivers, hooks, aliases, includes, a submodule's own config). Otherwise it is rated mutating, and the card says
+  the repository's own git settings could run a program, read from elsewhere or print a secret. Before any git
+  process starts, the daemon finds the repository itself, as git would: from the folder the command runs in up to
+  the filesystem's root, as written and once links are followed. A `.git` file's `gitdir:` line and a `commondir`
+  file are read without git, and a network path in them (`\\host\…`, `//host/…`) is never opened. The rating
+  stands only when:
+  - there is no `.git` anywhere up to the root, or the repository's git folder, shared git folder and top folder
+    are all inside the agent's workspace, as written and once links are followed; a `.git` in any folder above
+    the workspace asks, as does a git folder itself (a `.git` folder, or a folder with a `HEAD` file and an
+    `objects`, `refs` or `commondir` entry). With no repository the check starts no git process and the command
+    keeps its rating, except `git diff`, `show` and `blame`: there git compares the paths it is given as files and
+    folders (`git diff . dirA` prints them), so they ask;
+  - `.git`, `commondir`, `config` and `config.worktree` are plain files or folders, not links;
+  - its config (and `config.worktree` when worktree config is on) sets only what `git init` and `git clone`
+    write, who commits, and two values other tools leave (`branch.*.vscode-merge-base`,
+    `lfs.repositoryformatversion`), with no include and nothing the daemon's reader doesn't fully understand;
+  - its hooks folder holds only `*.sample` files;
+  - it has no `.gitmodules`, no `modules` folder and no gitlink;
+  - it borrows no objects (`objects/info/alternates` or `http-alternates`), its objects folder is inside the
+    workspace, and the app's environment sets neither `GIT_ALTERNATE_OBJECT_DIRECTORIES` nor `GIT_OBJECT_DIRECTORY`;
+  - no folder at its top, or on the way down to where the command runs, is a repository of its own;
+  - only then is `git rev-parse` run (it runs nothing from the repository's config), and its answer must name the
+    repository the daemon found;
+  - for `git show`, `git diff` and `git blame`, which print files' contents, the repository has never tracked a
+    file with a credential store's name, now (`git ls-files`) or in any commit reachable from a ref or the reflog
+    (`git log --all --reflog`), so a `.env` committed and later removed, or reset away, still asks.
+
+  A write or edit into a `.git` folder always asks under `guarded`, and no folder grant covers it. A
+  `.gitattributes` file can name a diff or filter driver, but a driver runs a program only if config defines it.
+  Your global and system git config stay trusted, so a `.gitattributes` in the workspace that names a filter your
+  global config defines (Git LFS, for example) still runs that filter. A git command that runs as read-only is
+  started without the variables that name another repository, config or program (`GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_CONFIG_*`, `GIT_EXTERNAL_DIFF`, `GIT_SSH*`, `GIT_ASKPASS`, `GIT_EDITOR` and the like), with optional locks
+  off (so `git status` doesn't write the index) and no pager or password prompt. `git remote show` is read-only
+  only with `-n`, since without it git asks the remote. The check is made when the call is planned, and the check
+  and the run are separate moments: a change to the repository between them isn't covered.
 - `rm -rf`, privilege escalation, force-push and similar are **dangerous**. They always ask and can never be remembered.
+  A recursive delete (`rm -r`, `Remove-Item -Recurse` or any abbreviation PowerShell accepts, such as `-Rec`) is
+  dangerous with or without `-f` or `-Force`: commands here run without a terminal, so nothing prompts before each
+  file. So is a delete of `/`, `~` or a drive root.
 - Anything that mentions a credential store (`.ssh`, `.aws`, `.gnupg`, browser login data, `.env`, key files) is also **dangerous**, whether it's a command or a file read.
-- Pipes into interpreters are **unknown**.
+  The file names count in any case, alone or at the end of a path, and in a command also after `;`, `|`, `&`, `=`,
+  a parenthesis or a quote, and with empty quotes, backslash or backtick escapes or trailing dots taken out
+  (`.e''nv`, `.e\nv`, `.env.`). `*.key`, `*.jks`, `*.keystore` and `*.tfvars` count only as a file name with a name
+  before the dot (so `jq .key` doesn't). `jq`'s filter is a field name, not a file, when it comes right after `jq`
+  and nothing but `-r`, `-c` or `-S` and picks fields and indexes (`jq .pgpass data.json` doesn't count, though
+  `.env` there still does; `jq -f .pgpass x` does). `credentials` alone counts only under a folder or as a file a
+  command reads (`cat credentials`); a folder search and git's history check see a top-level one as `/credentials`.
+  The names are: private keys (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `*.key`, `*.pem`, `*.p12`,
+  `*.pfx`, `*.jks`, `*.keystore`), password stores (`*.kdbx`, `.netrc`, `_netrc`, `.pgpass`, `.htpasswd`,
+  `wallet.dat`), cloud credentials (`credentials`, `credentials.json`, `client_secret*.json`,
+  `service-account*.json`, `*serviceaccount*.json`, `kubeconfig`, `kubeconfig.yaml`, `.dockercfg`,
+  `.docker/config.json`), Terraform state and variables (`terraform.tfstate`, `terraform.tfstate.backup`, `*.tfvars`,
+  `*.tfvars.json`) and secret files (`secrets.yaml`, `secrets.yml`, `secrets.json`, `secret.yaml`, `secret.yml`,
+  `secret.json`). A read through a link is rated by where the link leads too. Certificates (`.crt`, `.cer`) aren't
+  on the list; an `id_rsa.pub` and the like still count, as they did before.
+- A command the classifier can't rate (a pipe into an interpreter, `Invoke-Expression`) is **mutating**: it asks.
+- On Windows, a write to an NTFS stream (`notes.md:s1`) is dangerous, so it always asks; a path with a stream is
+  judged by the file before the `:` for links. A write `guarded` let through is checked again just before it
+  writes, and fails if the path has since come to lead out of the workspace or gained a second hard link.
 
 **The agent browser**
 - Reading runs without asking (`browser`): opening pages, snapshots, screenshots, scrolling, going back, tabs. So do
@@ -927,7 +1248,7 @@ or `dangerous`:
 **Where things run and what leaves the machine**
 - The daemon only dials out: to the box host on `127.0.0.1` with a per-launch bearer token, or to your remote box over HTTPS with its token.
 - Each agent works in its own folder under `<userData>/box/workspaces/<agentId>`, or `/home/user/agents/<agentId>` on the cloud computer. The daemon picks the folder from the agent id itself, so a remote box can't widen it.
-- An approval relayed by the box counts only if you gave it in the app on this PC, to the card the daemon issued for exactly that call; the card shows the daemon's own description. A remote box can ask, but can't approve or reword.
+- An approval relayed by the box counts only if you gave it in the app on this PC, to the card the daemon issued for exactly that call; the card shows the daemon's own description. The one exception: with the box this app started on this PC, a paired phone with both approval switches on can allow once a command (not high risk or unrated) or a write in the agent's folder, and the app checks that its own box process asked, for that card, with the daemon's own text. A remote box can ask, but can't approve or reword, from the app or a phone.
 - Everything stays on this computer except requests to the model providers you connect, the MCP servers you add (and
   their sign-in servers) and, for cloud agents, the E2B sandbox. With a remote box, the box's data, the keys you
   connect and MCP sign-ins live on your server instead. The installed app also asks GitHub for this repository's

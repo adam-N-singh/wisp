@@ -41,11 +41,13 @@ type Row =
 const SETTINGS: Array<{ section: SettingsSection; label: string; keywords?: string; shortcut?: string }> = [
   { section: "general", label: "General", keywords: "appearance notifications spell", shortcut: "openSettings" },
   { section: "box", label: "Box", keywords: "remote server" },
+  { section: "reach", label: "Reach", keywords: "whatsapp phone mobile link pair" },
   { section: "model", label: "Models", keywords: "provider api key chatgpt claude default model" },
   { section: "cloud", label: "Cloud computer", keywords: "e2b sandbox" },
   { section: "permissions", label: "Permissions", keywords: "approvals tools" },
   { section: "vault", label: "Vault", keywords: "passwords logins contact info address import csv" },
   { section: "mcp", label: "MCP servers", keywords: "tools connectors apps" },
+  { section: "usage", label: "Usage", keywords: "tokens cost cache" },
   { section: "about", label: "About", keywords: "version" },
 ];
 

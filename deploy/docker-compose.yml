@@ -21,10 +21,14 @@ services:
         required: false
     environment:
       WISP_BOX_BEHIND_TLS_PROXY: "1"
+    # Everything the box keeps, including the WhatsApp session and the paired phones (/data/channels,
+    # owner-only files, not encrypted): keep the volume private and back it up like the rest.
+    # The WhatsApp worker only dials out, so nothing new is exposed.
     volumes:
       - box-data:/data
-    expose:
-      - "8787"
+    # On the server's loopback only, for an SSH tunnel (ssh -L 8787:127.0.0.1:8787 server); not reachable from the network.
+    ports:
+      - "127.0.0.1:8787:8787"
 
   caddy:
     image: caddy:2

@@ -37,9 +37,10 @@ export async function* streamMock(request: ModelRequest, model?: Extract<Resolve
   }
   const lastUser = [...request.items].reverse().find((item) => item.kind === "user");
   const text = lastUser?.kind === "user" ? lastUser.parts.filter((part) => part.type === "text").map((part) => (part.type === "text" ? part.text : "")).join("\n") : "";
-  // User messages start with a "[Sent …]" line, and a note on the pages the user changed after it; the command is what follows.
+  // User messages start with a "[Sent …]" line (and a "[Sent from …]" line for one from a phone), then notes on what the agent learned and on the pages the user changed; the command is what follows.
   const message = text
-    .replace(/^\[Sent [^\]]*\]\n?/, "")
+    .replace(/^(\[Sent [^\]]*\]\n?)+/, "")
+    .replace(/^\[Since this conversation started: [^\n]*\]\n?/, "")
     .replace(/^\[I changed (this page|these pages) since my last message: [^\n]*\]\n?/, "")
     .trim();
   const room = roomTurn(message, request.system);

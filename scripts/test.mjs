@@ -13,7 +13,15 @@ mkdirSync(join(out, "wasm"), { recursive: true });
 cpSync(join(root, "node_modules/web-tree-sitter/tree-sitter.wasm"), join(out, "wasm/tree-sitter.wasm"));
 cpSync(join(root, "node_modules/tree-sitter-bash/tree-sitter-bash.wasm"), join(out, "wasm/tree-sitter-bash.wasm"));
 
-const tests = readdirSync(join(root, "test/unit")).filter((name) => name.endsWith(".test.ts"));
+// Usage: npm test -- [file-substring] [name-pattern]
+const [fileFilter, namePattern] = process.argv.slice(2);
+const tests = readdirSync(join(root, "test/unit")).filter(
+  (name) => name.endsWith(".test.ts") && (!fileFilter || name.includes(fileFilter)),
+);
+if (tests.length === 0) {
+  console.error(`No test file matches "${fileFilter}"`);
+  process.exit(1);
+}
 await build({
   entryPoints: tests.map((name) => join(root, "test/unit", name)),
   outdir: out,
@@ -30,5 +38,5 @@ await build({
   define: { "import.meta.url": "__import_meta_url", "process.env.TEST_WASM_DIR": JSON.stringify(join(out, "wasm")) },
 });
 
-const result = spawnSync(process.execPath, ["--test", "--test-reporter=spec", ...tests.map((name) => join(out, name.replace(/\.ts$/, ".cjs")))], { stdio: "inherit" });
+const result = spawnSync(process.execPath, ["--test", "--test-reporter=spec", ...(namePattern ? [`--test-name-pattern=${namePattern}`] : []), ...tests.map((name) => join(out, name.replace(/\.ts$/, ".cjs")))], { stdio: "inherit" });
 process.exit(result.status ?? 1);

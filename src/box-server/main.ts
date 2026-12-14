@@ -20,9 +20,10 @@ async function main(): Promise<void> {
     if (closing) return;
     closing = true;
     log(`${signal}: stopping`);
-    server.close();
-    // Running turns end with the process; their transcripts were written as they streamed.
-    setTimeout(() => process.exit(0), 500).unref();
+    // Running turns end with the process; their transcripts were written as they streamed. The
+    // phone channel's worker gets its few seconds to save the session first.
+    void server.close().finally(() => process.exit(0));
+    setTimeout(() => process.exit(0), 7_000).unref();
   };
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   process.on("SIGINT", () => shutdown("SIGINT"));

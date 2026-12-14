@@ -33,6 +33,11 @@ import type { BoxStore } from "./store";
 
 export const MAX_BOT_HOPS = 3;
 export const MAX_GROUP_MEMBERS = 8;
+/**
+ * A member's turn ends after this. It is shorter than a hung provider's retry budget (four attempts
+ * of up to 90 s to the first event, plus 40 s of waits between them), so inside a room a member whose
+ * provider hangs runs out of time before its fallback model is reached.
+ */
 const DEFAULT_DEADLINE_MS = 180_000;
 /** The most room messages one turn's message carries. */
 const BATCH_LIMIT = 40;
@@ -445,8 +450,9 @@ export class Rooms {
     let timer: NodeJS.Timeout | null = null;
     const arm = () => {
       timer = setTimeout(() => {
-        // Waiting for the user's approval or answer doesn't count against the deadline.
-        if (harness.isAwaiting(member.id, sessionId)) return arm();
+        // Waiting for the user's approval or answer, or for the helper to summarise the member's earlier
+        // messages, doesn't count against the deadline.
+        if (harness.isAwaiting(member.id, sessionId) || harness.isSummarising(member.id, sessionId)) return arm();
         timedOut = true;
         harness.interrupt(member.id, sessionId);
       }, this.deps.deadlineMs ?? DEFAULT_DEADLINE_MS);

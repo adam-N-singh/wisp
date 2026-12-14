@@ -1,5 +1,6 @@
 // Small stroke icon set (16px grid).
 import type { SVGProps } from "react";
+import type { ChannelId } from "../../shared/channels";
 
 const paths = {
   plus: "M8 3v10M3 8h10",
@@ -68,6 +69,7 @@ const paths = {
   share: "M8 10V2.5M4.75 5.5 8 2.5l3.25 3M3 8.5v5h10v-5",
   users: "M6 7.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5ZM1.75 13c0-2.2 1.9-3.75 4.25-3.75s4.25 1.55 4.25 3.75M10.5 3.2a2.25 2.25 0 0 1 0 4.1M11.75 9.5c1.5.4 2.5 1.7 2.5 3.5",
   listTodo: "M2.5 3h3.5v3.5h-3.5zM2.5 10.75l1.25 1.25 2.5-2.5M8.5 4.75h5M8.5 11h5",
+  phone: "M5.5 1.5h5a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1ZM7.25 12.25h1.5",
 } as const;
 
 export type IconName = keyof typeof paths;
@@ -77,5 +79,17 @@ export function Icon({ name, size = 16, ...rest }: { name: IconName; size?: numb
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.4} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...rest}>
       <path d={paths[name]} />
     </svg>
+  );
+}
+
+const SENT_VIA: Record<ChannelId, string> = { "whatsapp-linked": "Sent from WhatsApp" };
+
+/** The mark on a user message sent from a phone, over a messaging channel. */
+export function SentViaMark({ via }: { via: ChannelId }) {
+  const title = SENT_VIA[via] ?? "Sent from a phone";
+  return (
+    <span className="sent-via" role="img" title={title} aria-label={title}>
+      <Icon name="phone" size={12} />
+    </span>
   );
 }

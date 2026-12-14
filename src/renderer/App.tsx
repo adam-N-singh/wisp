@@ -23,6 +23,7 @@ import { MOD_LABEL, onShortcutKeyDown, onShortcutKeyUp, openPalette } from "./sh
 import { app, openDialog, openSettings, restoreSelection, selectAgent, type SettingsSection } from "./store/app";
 import { startAgentData } from "./store/agent-data";
 import { layout, updateLayout } from "./store/layout";
+import { startChannels } from "./store/channels";
 import { startCloud } from "./store/cloud";
 import { modelSettings, startModels } from "./store/models";
 import { cancelCycle, cycle } from "./store/navigation";
@@ -76,6 +77,7 @@ export function App() {
     startAgentData();
     startModels();
     startCloud();
+    startChannels();
     void startRoster().then(async () => {
       if (app.get().agentId == null) await restoreSelection();
       void main.acceptDeepLinks();

@@ -16,8 +16,9 @@ import { agentWorkspace } from "../../src/local-exec/workspace";
 import { normalizeBoxUrl, probeBox, RemoteBoxClient, RemoteBoxError } from "../../src/main/remote-box";
 import type { BoxConfig, BoxServerStatus } from "../../src/shared/edges";
 import { readSse } from "../../src/shared/gateway-protocol";
-import type { ClaudeCodeStatus, TranscriptEntry, TranscriptEvent } from "../../src/shared/model";
+import { type AgentSummary, type ClaudeCodeStatus, CUSTOM_CONTEXT_WINDOW_MIN, type TranscriptEntry, type TranscriptEvent, type UsageSummary } from "../../src/shared/model";
 import { isInside } from "../../src/shared/paths";
+import { startScriptedModel } from "./scripted-model";
 
 const cleanup: Array<() => void> = [];
 after(() => {
@@ -147,6 +148,26 @@ test("box server config: the app's keys win per provider, the server's fill gaps
   assert.deepEqual(models(searchOff, { ...PUSHED, models: { ...PUSHED.models, webSearch: true, xSearch: true } }), [true, true]);
   assert.throws(() => readOperatorConfig({}, JSON.stringify({ webSearch: "yes" })), /isn't valid/);
 
+  // The app's helper and fallback models and its context windows reach the box server; without a push there are none.
+  const withChoices: BoxConfig = {
+    ...PUSHED,
+    models: { ...PUSHED.models, helperModel: { provider: "xai", model: "grok-mini" }, fallbackModel: { provider: "anthropic", model: "claude-sonnet-5-5" }, contextWindows: { "xai:grok-4.7": 256_000 } },
+  };
+  const chosen = effectiveConfig({ operator, pushed: withChoices, workspaceRoot: "/data/workspaces", claudeCode, chatGptSignedIn: false }).config.models;
+  assert.deepEqual(chosen.helperModel, { provider: "xai", model: "grok-mini" });
+  assert.deepEqual(chosen.fallbackModel, { provider: "anthropic", model: "claude-sonnet-5-5" });
+  assert.deepEqual(chosen.contextWindows, { "xai:grok-4.7": 256_000 });
+  const none = effectiveConfig({ operator, pushed: null, workspaceRoot: "/data/workspaces", claudeCode, chatGptSignedIn: false }).config.models;
+  assert.equal(none.helperModel, null);
+  assert.equal(none.fallbackModel, null);
+  assert.equal(none.contextWindows, undefined);
+  // A window pushed below today's floor (by an older app) counts as not set, as it does in the app.
+  const windows = (contextWindows: Record<string, number>) =>
+    effectiveConfig({ operator, pushed: { ...PUSHED, models: { ...PUSHED.models, contextWindows } }, workspaceRoot: "/data/workspaces", claudeCode, chatGptSignedIn: false }).config.models.contextWindows;
+  assert.equal(windows({ "custom:*": CUSTOM_CONTEXT_WINDOW_MIN - 1 }), undefined);
+  assert.deepEqual(windows({ "custom:*": 8_000, "xai:grok-4.7": 256_000 }), { "xai:grok-4.7": 256_000 });
+  assert.deepEqual(windows({ "custom:*": CUSTOM_CONTEXT_WINDOW_MIN }), { "custom:*": CUSTOM_CONTEXT_WINDOW_MIN });
+
   // Secrets leave the environment that MCP servers and Claude Code inherit; Claude Code's own token stays.
   const env: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: "a", OPENAI_API_KEY: "o", WISP_BOX_TOKEN: "t", CLAUDE_CODE_OAUTH_TOKEN: "c", PATH: "/bin" };
   scrubSecretEnv(env);
@@ -231,6 +252,34 @@ test("box server time zone: the app's zone applies unless TZ is set, and automat
   assert.equal(effectiveConfig({ operator, pushed: { ...PUSHED, timeZone: "Asia/Tokyo" }, workspaceRoot: "/data/workspaces", claudeCode: await NO_CLAUDE(), chatGptSignedIn: false }).config.timeZone, "Europe/Berlin", "the operator's TZ wins");
 });
 
+test("box server: where an automation's or scheduled skill's result goes survives saving, editing and the enable toggle", async () => {
+  const server = await boot(tempDir());
+  const { agent } = await api<{ agent: { id: string } }>(server, "addAgent", { name: "Courier", description: "" });
+  const trigger = { type: "cron", schedule: "0 9 * * *" };
+  const [created] = await api<Array<{ id: string; deliver?: string }>>(server, "addAgentAutomation", { id: agent.id, spec: { name: "Morning", prompt: "Say hi.", trigger, deliver: "phone" } });
+  assert.equal(created.deliver, "phone");
+  const [edited] = await api<Array<{ deliver?: string }>>(server, "editAgentAutomation", { id: agent.id, automationId: created.id, spec: { name: "Morning", prompt: "Say hello.", trigger } });
+  assert.equal(edited.deliver, "phone", "an edit without it keeps it");
+  const [toggled] = await api<Array<{ deliver?: string }>>(server, "toggleAgentAutomation", { id: agent.id, automationId: created.id, isEnabled: false });
+  assert.equal(toggled.deliver, "phone");
+  const [both] = await api<Array<{ deliver?: string }>>(server, "editAgentAutomation", { id: agent.id, automationId: created.id, spec: { name: "Morning", prompt: "Say hello.", trigger, deliver: "both" } });
+  assert.equal(both.deliver, "both");
+
+  const skills = await api<Array<{ id: string; name: string; trigger: { deliver?: string } | null }>>(server, "addAgentSkill", { id: agent.id, spec: { name: "Standup", description: "Use for standup notes.", body: "Steps.", trigger: { isEnabled: true, schedule: "0 9 * * 1-5", deliver: "phone" } } });
+  const standup = skills.find((skill) => skill.name === "Standup");
+  assert.ok(standup != null);
+  assert.equal(standup.trigger?.deliver, "phone");
+  // The app's skill editor saves the trigger without it: an edit without it keeps it.
+  const editedSkill = { name: "Standup", description: "Use for standup notes.", body: "Other steps.", trigger: { isEnabled: true, schedule: "0 9 * * 1-5", catchUp: false } };
+  const afterEdit = await api<Array<{ id: string; body: string; trigger: { deliver?: string } | null }>>(server, "editAgentSkill", { id: agent.id, skillId: standup.id, spec: editedSkill });
+  const kept = afterEdit.find((skill) => skill.id === standup.id);
+  assert.equal(kept?.body, "Other steps.");
+  assert.equal(kept?.trigger?.deliver, "phone", "an edit without it keeps it");
+  // A spec that sets it changes it; "app" is how a phone stops getting it.
+  const toApp = await api<Array<{ id: string; trigger: { deliver?: string } | null }>>(server, "editAgentSkill", { id: agent.id, skillId: standup.id, spec: { ...editedSkill, trigger: { ...editedSkill.trigger, deliver: "app" } } });
+  assert.equal(toApp.find((skill) => skill.id === standup.id)?.trigger?.deliver, "app");
+});
+
 test("box server gateway: prompts round-trip over HTTP and SSE, and PC tools run in the PC's folder", async () => {
   const dir = tempDir();
   const server = await boot(dir, {}, { WISP_BOX_DEFAULT_MODEL: "mock:mock-1" });
@@ -275,6 +324,10 @@ test("box server gateway: prompts round-trip over HTTP and SSE, and PC tools run
   await until(reply(/You said: "hello from the PC"/));
   assert.ok(events.some((event) => event.channel === "transcript" && (event.payload as TranscriptEvent).type === "appended"), "transcript events reach the SSE stream");
   assert.ok(events.some((event) => event.channel === "agent-saved"));
+  // The mock's reply reported its tokens: Settings → Usage reads them over the gateway.
+  const usage = await api<UsageSummary>(server, "usageSummary", { days: 7 });
+  assert.deepEqual(usage.totals, { steps: 1, input: 42, output: 24, cached: 0 });
+  assert.deepEqual(usage.byAgent.map((row) => row.agentId), [agent.id]);
 
   await api(server, "deliverMessage", { agentId: agent.id, prompt: "/tool list_directory {}", clientNonce: "n2" });
   await until(() => requests.length === 1);
@@ -530,4 +583,79 @@ test("box server TLS: serves HTTPS with its own certificate", async () => {
   assert.equal(health.status, 200);
   assert.equal(JSON.parse(health.body).ok, true);
   assert.equal((await get("/health", "nope".repeat(12))).status, 401);
+});
+
+test("the context meter follows the model's window when the app pushes new windows, and the bot's model when it changes", async () => {
+  const model = await startScriptedModel(() => ({ text: "ok", usage: { input: 50_000, output: 5 } }));
+  cleanup.push(() => void model.close());
+  const server = await boot(tempDir());
+  const pushed = (windows: Record<string, number>): BoxConfig => ({ ...PUSHED, models: { ...model.models, contextWindows: windows } });
+  await admin(server, "configure", pushed({ "custom:scripted-1": 200_000 }));
+  const { agent } = await api<{ agent: AgentSummary }>(server, "addAgent", { name: "Meter", description: "" });
+  await api(server, "deliverMessage", { agentId: agent.id, prompt: "hello", clientNonce: "m1" });
+  const row = async () => (await api<AgentSummary[]>(server, "rosterAgents", {})).find((candidate) => candidate.id === agent.id)!;
+  await until(async () => !(await row()).isRunning && (await row()).contextUse != null);
+  assert.deepEqual((await row()).contextUse, { tokens: 50_000, window: 200_000 });
+  // (c) A wider window for its model: the same request, against it.
+  await admin(server, "configure", pushed({ "custom:scripted-1": 400_000 }));
+  const wider = (await row()).contextUse!;
+  assert.equal(wider.window, 400_000);
+  assert.ok(Math.abs(wider.tokens - 50_000) < 2_500, `${wider.tokens}`);
+  // (b) Another model: its window (unknown: 128,000), and an estimate made without this model's own count.
+  await api(server, "updateAgentConfig", { id: agent.id, model: "custom:other-1" });
+  const other = (await row()).contextUse!;
+  assert.equal(other.window, 128_000);
+  assert.ok(other.tokens < 10_000, `${other.tokens}`);
+});
+
+test("a box server's phone channel answers on a fresh box, starts no worker until linked, and gives the worker no secrets", async () => {
+  const dir = tempDir();
+  // An owner paired earlier; a server has no key, so the file is plain JSON (mode 0o600).
+  mkdirSync(join(dir, "channels"), { recursive: true });
+  writeFileSync(join(dir, "channels", "owners.json"), JSON.stringify({ owners: [{ chat: "15550001@s.whatsapp.net", number: "15550001", pairedAt: 1, label: "Alice" }], chats: {}, ignored: 0 }));
+  const envs: NodeJS.ProcessEnv[] = [];
+  const server = await startBoxServer({
+    settings: settingsFor(dir),
+    env: { XAI_API_KEY: "xai-secret", E2B_API_KEY: "e2b-secret", WISP_BOX_TOKEN: TOKEN, KEEP_ME: "1" },
+    version: "9.9.9-test",
+    detectClaudeCode: NO_CLAUDE,
+    spawnWhatsAppWorker: (env) => {
+      envs.push(env);
+      const exits: Array<(code: number | null) => void> = [];
+      return { send: () => undefined, onMessage: () => undefined, onExit: (fn) => void exits.push(fn), kill: () => exits.splice(0).forEach((fn) => fn(null)) };
+    },
+    log: () => undefined,
+  });
+  cleanup.push(() => void server.close());
+  const state = await api(server, "channelsState", {});
+  assert.equal(state.whatsapp.state, "off");
+  assert.deepEqual(state.owners.map((owner: { number: string }) => owner.number), ["15550001"]);
+  const pairing = await api(server, "startPhonePairing", {});
+  assert.match(pairing.code, /^\d{6}$/);
+  assert.equal((await api(server, "channelsState", {})).pairing.code, pairing.code);
+  assert.equal(await api(server, "removePhoneOwner", { number: "15550001" }), null);
+  assert.equal(envs.length, 0, "no worker for the state, a pairing code or a removal");
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "channels", "owners.json"), "utf8")).owners, [], "written plain, without the owner");
+
+  await api(server, "linkWhatsApp", { mode: "dedicated" });
+  assert.equal(envs.length, 1);
+  assert.equal(envs[0].KEEP_ME, "1");
+  for (const name of ["XAI_API_KEY", "E2B_API_KEY", "WISP_BOX_TOKEN"]) assert.equal(envs[0][name], undefined, name);
+  await api(server, "unlinkWhatsApp", {});
+  // Starting over is reachable like the rest: the owners file goes, and the channel is off and empty.
+  assert.equal(await api(server, "resetPhoneLink", {}), null);
+  const reset = await api(server, "channelsState", {});
+  assert.equal(reset.whatsapp.state, "off");
+  assert.deepEqual(reset.owners, []);
+  assert.equal(existsSync(join(dir, "channels", "owners.json")), false);
+  await server.close();
+});
+
+test("the admin edge takes no phone channel key: a configure carrying one stores none", async () => {
+  const dir = tempDir();
+  const server = await boot(dir);
+  await admin(server, "configure", { ...PUSHED, channelsKey: randomBytes(32).toString("base64") });
+  const saved = JSON.parse(readFileSync(join(dir, "app-config.json"), "utf8"));
+  assert.equal("channelsKey" in saved, false);
+  assert.equal("channelsKey" in (server.host.config() ?? {}), false);
 });

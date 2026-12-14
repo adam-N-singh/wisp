@@ -14,6 +14,7 @@ import { siteLabel } from "../shared/agent-browser";
 import type { LocalToolInfo, Risk, ToolPermission } from "../shared/model";
 import type { ToolPolicyVerdict } from "../shared/gateway-protocol";
 import { isInside } from "../shared/paths";
+import { insideReally, namesGitFolder, writesInside } from "./real-paths";
 
 export { isInside };
 
@@ -57,10 +58,19 @@ export interface Grant {
   scope: string;
 }
 
-function covers(grantScope: string, scope: string): boolean {
-  if (grantScope === "all" || grantScope === scope) return true;
-  if (grantScope.startsWith("dir:") && scope.startsWith("dir:")) return isInside(scope.slice(4), grantScope.slice(4));
-  return false;
+/**
+ * Whether a grant's scope covers an action's. A folder grant allows what is inside the folder as written and once
+ * links and junctions are followed, and each path written stays in it (writesInside) and isn't in a .git folder
+ * (namesGitFolder); a folder denial refuses what is inside it either way.
+ */
+function covers(grantScope: string, input: PolicyInput, denial: boolean): boolean {
+  if (grantScope === "all") return true;
+  if (grantScope.startsWith("dir:") && input.scope.startsWith("dir:")) {
+    const [folder, granted] = [input.scope.slice(4), grantScope.slice(4)];
+    if (denial) return isInside(folder, granted) || insideReally(folder, granted);
+    return isInside(folder, granted) && insideReally(folder, granted) && input.paths.every((path) => writesInside(path, granted) && !namesGitFolder(path));
+  }
+  return grantScope === input.scope;
 }
 
 export function evaluate(input: PolicyInput, permissions: Record<string, ToolPermission>, grants: Grant[]): ToolPolicyVerdict {
@@ -68,14 +78,16 @@ export function evaluate(input: PolicyInput, permissions: Record<string, ToolPer
   const base = { risk: input.risk, reasons: input.reasons, scope: input.scope };
   const mine = grants.filter((grant) => grant.toolId === input.permissionId);
   if (setting === "blocked") return { ...base, decision: "block" };
-  if (mine.some((grant) => grant.scope.startsWith("deny:") && covers(grant.scope.slice(5), input.scope))) return { ...base, decision: "block" };
+  if (mine.some((grant) => grant.scope.startsWith("deny:") && covers(grant.scope.slice(5), input, true))) return { ...base, decision: "block" };
   if (input.risk === "dangerous") return { ...base, decision: "ask" };
   if (setting === "trusted") return { ...base, decision: "allow" };
-  if (mine.some((grant) => !grant.scope.startsWith("deny:") && covers(grant.scope, input.scope))) return { ...base, decision: "allow" };
+  if (mine.some((grant) => !grant.scope.startsWith("deny:") && covers(grant.scope, input, false))) return { ...base, decision: "allow" };
   if (setting === "ask_always") return { ...base, decision: "ask" };
-  // guarded
+  // guarded: a write is let through only when every path stays in the workspace once links are followed and
+  // isn't a file with a second hard link (writesInside), and none is in a .git folder (git reads its settings,
+  // hooks and objects there); anything that can't be resolved asks.
   if (input.risk === "read-only") return { ...base, decision: "allow" };
-  if (input.paths.length > 0 && input.paths.every((path) => isInside(path, input.workspace))) return { ...base, decision: "allow" };
+  if (input.paths.length > 0 && input.paths.every((path) => writesInside(path, input.workspace) && !namesGitFolder(path))) return { ...base, decision: "allow" };
   return { ...base, decision: "ask" };
 }
 

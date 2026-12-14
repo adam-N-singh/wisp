@@ -1,6 +1,6 @@
 // Create / edit agent dialog, and the delete confirmation.
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AVATAR_COLORS, AVATAR_SHAPES, type AvatarColor, type AvatarShape, formatModelRef, type ModelRef, parseModelRef, SPEECH_PROVIDERS, type VoiceCapabilities } from "../../shared/model";
+import { AVATAR_COLORS, AVATAR_SHAPES, type AvatarColor, type AvatarShape, formatModelRef, type ModelRef, parseModelRef, type ProviderId, SPEECH_PROVIDERS, type VoiceCapabilities } from "../../shared/model";
 import { gateway } from "../bridge";
 import { closeDialog, openDialog, openSettings, selectAgent } from "../store/app";
 import { cloudSettings } from "../store/cloud";
@@ -13,6 +13,8 @@ import { ModelPicker } from "./ModelPicker";
 
 const READING_SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 const SPEECH_LABELS = { xai: "xAI", openai: "OpenAI" } as const;
+// Claude Code runs as its own engine and can't take over a turn part-way, so it is no fallback.
+const FALLBACK_EXCLUDED: ProviderId[] = ["claude-code"];
 
 /** The voice an agent's replies are read aloud in, and how fast; only voices of providers that can speak are offered. */
 function VoicePicker({ capabilities, voiceId, speed, onVoice, onSpeed }: { capabilities: VoiceCapabilities | undefined; voiceId: string | null; speed: number; onVoice: (id: string | null) => void; onSpeed: (speed: number) => void }) {
@@ -94,12 +96,14 @@ export function AgentDialog({ agentId }: { agentId?: string }) {
   const [shape, setShape] = useState<AvatarShape>(existing?.avatarShape ?? AVATAR_SHAPES[Math.floor(Math.random() * AVATAR_SHAPES.length)]);
   const [color, setColor] = useState<AvatarColor>(existing?.avatarColor ?? AVATAR_COLORS[Math.floor(Math.random() * (AVATAR_COLORS.length - 1))]);
   const [model, setModel] = useState<ModelRef | null>(existing?.model ? parseModelRef(existing.model, modelSettings.get().defaultModel) : null);
+  const [fallbackModel, setFallbackModel] = useState<ModelRef | null>(existing?.fallbackModel ? parseModelRef(existing.fallbackModel, modelSettings.get().defaultModel) : null);
   const [computer, setComputer] = useState<"local" | "cloud">(existing?.computer ?? "local");
   const [subagentApprovals, setSubagentApprovals] = useState(existing?.backgroundSubagentApprovals === true);
   const [voiceId, setVoiceId] = useState<string | null>(existing?.voiceId ?? null);
   const [voiceSpeed, setVoiceSpeed] = useState(existing?.voiceSpeed ?? 1);
   const voiceCapabilities = useVoiceCapabilities(agentId ?? null);
   const cloud = useStore(cloudSettings);
+  const models = useStore(modelSettings);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -116,7 +120,7 @@ export function AgentDialog({ agentId }: { agentId?: string }) {
       } else {
         await gateway.editAgent({ id, profile, editedFields: ["name", "description", "avatarShape", "avatarColor"] });
       }
-      const updated = await gateway.updateAgentConfig({ id, instructions: instructions.trim(), model: model != null ? formatModelRef(model) : null, computer, backgroundSubagentApprovals: subagentApprovals });
+      const updated = await gateway.updateAgentConfig({ id, instructions: instructions.trim(), model: model != null ? formatModelRef(model) : null, fallbackModel: fallbackModel != null ? formatModelRef(fallbackModel) : null, computer, backgroundSubagentApprovals: subagentApprovals });
       if (updated != null) upsertAgent(updated);
       if (voiceId !== (existing?.voiceId ?? null) || voiceSpeed !== (existing?.voiceSpeed ?? 1)) await gateway.changeAgentVoice({ id, voiceId, voiceSpeed });
       // The model's provider and the voice decide who transcribes and speaks for it.
@@ -171,6 +175,17 @@ export function AgentDialog({ agentId }: { agentId?: string }) {
         <div className="field">
           <span className="field__label">Model</span>
           <ModelPicker label="Model" value={model} onChange={setModel} allowDefault />
+        </div>
+        <div className="field">
+          <span className="field__label">Fallback model</span>
+          {(model ?? models.defaultModel).provider === "claude-code" ? (
+            <span className="muted">Claude Code runs as its own engine, so an agent on it has no fallback model.</span>
+          ) : (
+            <>
+              <ModelPicker label="Fallback model" value={fallbackModel} onChange={setFallbackModel} allowDefault exclude={FALLBACK_EXCLUDED} />
+              <span className="muted">Used for the rest of a turn when this agent’s own model is unavailable.</span>
+            </>
+          )}
         </div>
         <div className="field">
           <span className="field__label">Computer</span>

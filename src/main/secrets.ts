@@ -1,5 +1,5 @@
 // Secrets (provider API keys, ChatGPT and MCP sign-in tokens, the cloud
-// computer key, the remote box's token)
+// computer key, the remote box's token, the key that seals the phone channel's files)
 // encrypted with Electron safeStorage (DPAPI on Windows, Keychain on macOS,
 // libsecret on Linux) in `secrets.json`. Plaintext never touches disk; if
 // safeStorage is unavailable values are kept in memory for this session only.
@@ -19,6 +19,8 @@ export type SecretName =
   | "e2b-api-key"
   /** Bearer token of the remote box server. */
   | "box-remote-token"
+  /** 32 random bytes (base64) that seal the box's phone channel files; made once, passed only to the box on this PC. */
+  | "channels-key"
   /** Before multiple providers: the single OpenAI-compatible key (migrated on start). */
   | "model-api-key";
 
@@ -46,6 +48,11 @@ export class SecretStore {
     } catch {
       return null;
     }
+  }
+
+  /** Whether what set() stores outlives this session (safeStorage works here). */
+  persistent(): boolean {
+    return safeStorage.isEncryptionAvailable();
   }
 
   has(name: SecretName): boolean {

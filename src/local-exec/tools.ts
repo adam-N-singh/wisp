@@ -5,6 +5,9 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { gitReadEnv, gitRepositoryRisk, namesGit, NO_REPOSITORY } from "./git-repository";
+import { printsGitContent } from "./read-gate";
+import { insideWorkspace, namesGitFolder, ntfsStream, realPath, writesInside } from "./real-paths";
 import {
   adoptedText,
   AWAIT_COMMAND_DESCRIPTION,
@@ -12,6 +15,7 @@ import {
   awaitText,
   BACKGROUND_PARAMETER,
   type BackgroundShellStatus,
+  formatDuration,
   startedText,
   STOP_COMMAND_DESCRIPTION,
   STOP_COMMAND_PARAMETERS,
@@ -22,18 +26,33 @@ import type { LocalToolDescriptor } from "../shared/gateway-protocol";
 import type { VaultFillReply, VaultListReply, VaultPlanInfo } from "../shared/vault";
 import type { LocalToolAction, Risk } from "../shared/model";
 import { type BackgroundShells, killProcessTree } from "./background";
-import { classifyBash } from "./bash-classify";
+import { classifyBash, type CommandFinding } from "./bash-classify";
 import { BROWSER_TOOLS } from "./browser-tools";
 import { classifyPowerShell } from "./powershell-classify";
 import { dirScope, isInside } from "./policy";
 import { mentionsSensitiveLocation } from "./sensitive";
 import { VAULT_TOOLS } from "./vault-tools";
 
-/** Reads inside the agent's workspace are read-only; elsewhere they ask; credential stores are dangerous. */
+/**
+ * Reads inside the agent's workspace, once links and junctions are followed, are read-only; elsewhere they ask;
+ * credential stores, as named or where a link leads, are dangerous. (A hard link reads like any file.)
+ */
 function readRisk(path: string, workspace: string): { risk: Risk; reasons: string[] } {
-  if (mentionsSensitiveLocation(path)) return { risk: "dangerous", reasons: [`${path} may contain credentials or keys`] };
-  if (isInside(path, workspace)) return { risk: "read-only", reasons: [] };
+  const real = realPath(path);
+  if (mentionsSensitiveLocation(path) || (real != null && mentionsSensitiveLocation(real))) return { risk: "dangerous", reasons: [`${path} may contain credentials or keys`] };
+  if (insideWorkspace(path, workspace)) return { risk: "read-only", reasons: [] };
+  if (isInside(path, workspace)) return { risk: "unknown", reasons: [`${path} leads outside the agent's workspace through a link, or can't be followed`] };
   return { risk: "unknown", reasons: [`reads outside the agent's workspace: ${path}`] };
+}
+
+/**
+ * What a write's card says besides what it writes: that the path is in a .git folder (namesGitFolder), which always
+ * asks, or that a path in the workspace as written isn't one the policy lets through (writesInside).
+ */
+function writeReasons(path: string, workspace: string): string[] {
+  const git = namesGitFolder(path) ? [`${path} is in a .git folder, which holds a repository's settings, hooks and objects`] : [];
+  if (!isInside(path, workspace) || writesInside(path, workspace)) return git;
+  return [...git, insideWorkspace(path, workspace) ? `${path} has another hard link, which may be a file elsewhere` : `${path} leads outside the agent's workspace through a link, or can't be followed`];
 }
 
 export interface ToolContext {
@@ -50,6 +69,13 @@ export interface ToolContext {
   answer?: string | null;
   /** The approval this call runs on, when the user gave one on this PC (main checks it again for a vault fill). */
   approvalId?: string | null;
+  /** The call runs on a paired phone's allow-once: a command is stopped at its timeout, not left running (run_shell). */
+  phoneApproved?: boolean;
+  /**
+   * The policy let this write run without asking because each path stayed in the workspace (writesInside): write_file
+   * and edit_file check that again just before they write, and fail when it no longer holds.
+   */
+  unaskedWrite?: boolean;
   host: {
     grabScreen(): Promise<{ pngBase64: string; width: number; height: number } | null>;
     getClipboardText(): Promise<string>;
@@ -81,6 +107,8 @@ export interface ToolPlan {
   title: string;
   /** Goes on the card as its description; a vault fill's names the item and site main checks. */
   description?: string;
+  /** A command's: some part of it can't be rated (Classification.opaque). Only `false` lets a phone be offered it. */
+  opaque?: boolean;
 }
 
 export interface ToolOutput {
@@ -112,6 +140,40 @@ export function shellInvocation(command: string): [string, string[]] {
   return usesPowerShell
     ? ["powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", `$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ${command}`]]
     : [process.env.SHELL || "/bin/bash", ["-lc", command]];
+}
+
+/**
+ * What answering "always" to a command covers: its one program ("cmd:<program>") when every command in it is that
+ * program and the line starts with the program's plain name; otherwise the exact command. A line that starts with
+ * anything else ($, a bracket, &, ., a quote, a path, an assignment) or, in PowerShell, holds a backtick, a # or a
+ * character outside ASCII may do something the program's name doesn't say.
+ */
+export function commandScope(command: string, commands: CommandFinding[], shell: "bash" | "powershell"): string {
+  const program = commands[0]?.name ?? "";
+  const singleProgram = commands.every((finding) => finding.name === program);
+  const first = command.trimStart().split(/\s+/)[0] ?? "";
+  const plain = /^[A-Za-z][A-Za-z0-9_.-]*$/.test(first) && (shell === "powershell" ? first.toLowerCase() === program.toLowerCase() : first === program);
+  const hidden = shell === "powershell" && /[`#]|[^\x20-\x7e\t\r\n]/.test(command);
+  return program !== "" && singleProgram && plain && !hidden ? `cmd:${program}` : `exact:${command}`;
+}
+
+/**
+ * For a write the policy let through without asking (ToolContext.unaskedWrite): fails when the path no longer stays
+ * in the workspace (writesInside), say a folder became a junction out of it or the file gained a second hard link
+ * after the check, or when it now leads into a .git folder (namesGitFolder).
+ */
+function stillInside(path: string, context: ToolContext): void {
+  if (context.unaskedWrite === true && !writesInside(path, context.cwd)) {
+    throw new Error(`${path} no longer stays in the agent's workspace (it leads out through a link, or has another hard link), so nothing was written. Ask the user before writing there.`);
+  }
+  if (context.unaskedWrite === true && namesGitFolder(path)) {
+    throw new Error(`${path} now leads into a .git folder, so nothing was written. Ask the user before writing there.`);
+  }
+}
+
+/** Why a file tool's write isn't a plain file write, on Windows: an NTFS stream (file:stream), which the app can't check. Null otherwise. */
+function streamWrite(path: string): string | null {
+  return ntfsStream(path) != null ? `${path} names an NTFS stream of a file, which may be a file elsewhere` : null;
 }
 
 const shellEnv = (): NodeJS.ProcessEnv => ({ ...process.env, TERM: "dumb", PAGER: "cat", GIT_PAGER: "cat" });
@@ -146,18 +208,36 @@ export const LOCAL_TOOLS: Record<string, LocalTool> = {
     },
     async plan(args, context) {
       const command = String(args.command ?? "");
-      const verdict = usesPowerShell ? classifyPowerShell(command) : await classifyBash(command, context.wasmDir);
-      const program = verdict.commands[0]?.name ?? "";
-      const singleProgram = verdict.commands.every((finding) => finding.name === program);
+      // Where it runs, for the phone gate (the paths a command names are read from there) and for the card.
+      const cwd = resolvePath(args.cwd, context.cwd);
+      const phone = { workspace: context.cwd, cwd };
+      const verdict = usesPowerShell ? classifyPowerShell(command, phone) : await classifyBash(command, context.wasmDir, phone);
+      const inWorkspace = insideWorkspace(cwd, context.cwd);
+      const folder = inWorkspace ? relative(resolve(context.cwd), cwd).split(/[\\/]+/).filter((part) => part !== "").join("/") : "";
       const sensitive = mentionsSensitiveLocation(command);
+      let risk: Risk = sensitive ? "dangerous" : verdict.risk;
+      const reasons = sensitive ? ["touches a location that may hold credentials or keys", ...verdict.reasons] : [...verdict.reasons];
+      // A git command stays read-only only in a repository that can't make git run a program (git-repository.ts).
+      if (risk === "read-only" && namesGit(command)) {
+        // git show, diff and blame print files' content (printsGitContent, from read-gate.ts's table), so the
+        // repository must never have tracked a credential file, and there must be one at all.
+        const repository = await gitRepositoryRisk(cwd, context.cwd, { content: printsGitContent(command) });
+        if (repository != null) {
+          risk = "mutating";
+          reasons.unshift(repository === NO_REPOSITORY ? NO_REPOSITORY : `the repository's own git settings could run a program, read from elsewhere or print a secret: ${repository}`);
+        }
+      }
       return {
-        risk: sensitive ? "dangerous" : verdict.risk,
-        reasons: sensitive ? ["touches a location that may hold credentials or keys", ...verdict.reasons] : verdict.reasons,
-        scope: program && singleProgram ? `cmd:${program}` : `exact:${command}`,
+        risk,
+        reasons,
+        scope: commandScope(command, verdict.commands, usesPowerShell ? "powershell" : "bash"),
         paths: [],
         action: "run-command",
-        target: command,
+        // A subfolder of the workspace is shown before the command, on the card and to a phone.
+        target: folder === "" ? command : `in ${folder}: ${command}`,
         title: verdict.risk === "dangerous" ? "Run a risky command" : args.background === true ? "Run a command in the background" : "Run a command",
+        // Not offered to a phone when it runs outside the workspace, or in the background (it goes on after the turn).
+        opaque: verdict.opaque || !inWorkspace || args.background === true,
       };
     },
     async execute(args, context) {
@@ -165,14 +245,17 @@ export const LOCAL_TOOLS: Record<string, LocalTool> = {
       const cwd = resolvePath(args.cwd, context.cwd);
       if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
       const [file, argv] = shellInvocation(command);
+      // A git command run as read-only gets no variable that names another repository, config or program, and
+      // doesn't write the index (gitReadEnv); the command line itself is unchanged.
+      const env = context.plan?.risk === "read-only" && namesGit(command) ? gitReadEnv(shellEnv()) : shellEnv();
       if (args.background === true) {
-        const task = context.shells.start({ agentId: context.agentId, command, cwd, file, args: argv, env: shellEnv() });
+        const task = context.shells.start({ agentId: context.agentId, command, cwd, file, args: argv, env });
         return { output: startedText(task), task };
       }
       const timeout = Math.min(Math.max(Number(args.timeout_ms) || 120_000, 1_000), 600_000);
       const startedAt = Date.now();
       return await new Promise<ToolOutput>((resolveOutput, reject) => {
-        const child = spawn(file, argv, { cwd, env: shellEnv(), detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+        const child = spawn(file, argv, { cwd, env, detached: process.platform !== "win32", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
         let output = "";
         let total = 0;
         let pending = "";
@@ -193,9 +276,16 @@ export const LOCAL_TOOLS: Record<string, LocalTool> = {
         child.stderr?.on("data", onData);
         const tailOf = () => (output.length > SHELL_OUTPUT_LIMIT ? `…[earlier output truncated]\n${output.slice(-SHELL_OUTPUT_LIMIT)}` : output);
         let interrupted = false;
+        let timedOut = false;
         let adopted = false;
-        // Past its timeout the command isn't stopped: it goes on as a background command.
+        // Past its timeout the command isn't stopped: it goes on as a background command. One a phone
+        // approved is stopped instead, so it never runs on past what the phone was asked about.
         const timer = setTimeout(() => {
+          if (context.phoneApproved === true) {
+            timedOut = true;
+            killTree(child);
+            return;
+          }
           adopted = true;
           context.signal.removeEventListener("abort", onAbort);
           child.stdout?.off("data", onData);
@@ -220,7 +310,11 @@ export const LOCAL_TOOLS: Record<string, LocalTool> = {
           context.signal.removeEventListener("abort", onAbort);
           if (flushTimer != null) clearTimeout(flushTimer);
           flush();
-          const status = interrupted ? "Command interrupted." : `Exit code ${code ?? signal}.`;
+          const status = timedOut
+            ? `Stopped at its timeout (${formatDuration(timeout)}): a command approved from a phone isn't left running.`
+            : interrupted
+              ? "Command interrupted."
+              : `Exit code ${code ?? signal}.`;
           resolveOutput({ output: `${tailOf().trimEnd()}\n\n${status}`.trim() });
         });
       });
@@ -378,6 +472,8 @@ export const LOCAL_TOOLS: Record<string, LocalTool> = {
             if (!SKIP_DIRS.has(entry.name)) walk(full);
             continue;
           }
+          // The search stays under the folder the policy rated: a link that leads out of it isn't read.
+          if (entry.isSymbolicLink() && !insideWorkspace(full, root)) continue;
           const rel = relative(root, full).replace(/\\/g, "/");
           if (globRegex != null && !globRegex.test(rel) && !globRegex.test(entry.name)) continue;
           let buffer: Buffer;
@@ -411,10 +507,20 @@ export const LOCAL_TOOLS: Record<string, LocalTool> = {
     plan(args, context) {
       const path = resolvePath(args.path, context.cwd);
       const exists = existsSync(path);
-      return { risk: "mutating", reasons: [`${exists ? "overwrites" : "creates"} ${path}`], scope: dirScope([path]), paths: [path], action: "write-file", target: path, title: exists ? "Overwrite a file" : "Create a file" };
+      const stream = streamWrite(path);
+      return {
+        risk: stream != null ? "dangerous" : "mutating",
+        reasons: [`${exists ? "overwrites" : "creates"} ${path}`, ...(stream != null ? [stream] : writeReasons(path, context.cwd))],
+        scope: dirScope([path]),
+        paths: [path],
+        action: "write-file",
+        target: path,
+        title: exists ? "Overwrite a file" : "Create a file",
+      };
     },
     async execute(args, context) {
       const path = resolvePath(args.path, context.cwd);
+      stillInside(path, context);
       const existed = existsSync(path);
       mkdirSync(dirname(path), { recursive: true });
       const content = String(args.content ?? "");
@@ -436,10 +542,20 @@ export const LOCAL_TOOLS: Record<string, LocalTool> = {
     },
     plan(args, context) {
       const path = resolvePath(args.path, context.cwd);
-      return { risk: "mutating", reasons: [`edits ${path}`], scope: dirScope([path]), paths: [path], action: "write-file", target: path, title: "Edit a file" };
+      const stream = streamWrite(path);
+      return {
+        risk: stream != null ? "dangerous" : "mutating",
+        reasons: [`edits ${path}`, ...(stream != null ? [stream] : writeReasons(path, context.cwd))],
+        scope: dirScope([path]),
+        paths: [path],
+        action: "write-file",
+        target: path,
+        title: "Edit a file",
+      };
     },
     async execute(args, context) {
       const path = resolvePath(args.path, context.cwd);
+      stillInside(path, context);
       const original = readFileSync(path, "utf8");
       const oldString = String(args.old_string ?? "");
       if (oldString.length === 0) throw new Error("old_string is empty.");

@@ -6,11 +6,13 @@
 //   dist/local-exec/main.cjs      local-exec daemon utility process
 //   dist/claude-bridge/main.cjs   stdio MCP server Claude Code loads for the app's tools
 //   dist/box-server/main.cjs      the box host as a standalone Node server (no Electron)
-//   dist/renderer/                React UI (Vite)
+//   dist/whatsapp-worker/main.mjs the WhatsApp linked-device worker (ESM; the only bundle with Baileys)
+//   dist/renderer/               React UI (Vite)
 //   dist/wasm/                    tree-sitter runtime + bash grammar
 //   dist/assets/                  tray and app icons
-// `--box-server` builds only the standalone server and the bridge it runs
-// (what the Docker image needs) and leaves the rest of dist/ alone.
+// `--box-server` builds only the standalone server, the bridge and the
+// WhatsApp worker it runs (what the Docker image needs) and leaves the rest of
+// dist/ alone.
 import { build, context } from "esbuild";
 import { cp, mkdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -34,7 +36,11 @@ const noElectron = {
 // `__import_meta_url` from __filename.
 // Sandboxed preloads can't require node:url, and don't need it.
 const IMPORT_META_BANNER = "const __import_meta_url = require('node:url').pathToFileURL(__filename).href;";
-const nodeTarget = { platform: "node", format: "cjs", target: "node22", bundle: true, sourcemap: "linked", logLevel: "info" };
+// ESM bundles have import.meta but no require, which bundled CommonJS dependencies call.
+const ESM_REQUIRE_BANNER = "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);";
+const nodeTarget = { platform: "node", target: "node22", bundle: true, sourcemap: "linked", logLevel: "info" };
+// Optional peers of Baileys for media processing and link previews: never loaded by the worker.
+const BAILEYS_OPTIONAL_PEERS = ["sharp", "jimp", "audio-decode", "link-preview-js"];
 
 const entries = [
   { in: "src/main/main.ts", out: "dist/main/main.cjs", external: ["electron"], shim: true },
@@ -48,6 +54,15 @@ const entries = [
   { in: "src/local-exec/main.ts", out: "dist/local-exec/main.cjs", external: ["electron"], shim: true },
   { in: "src/claude-bridge/main.ts", out: "dist/claude-bridge/main.cjs", external: [], shim: false, boxServer: true },
   { in: "src/box-server/main.ts", out: "dist/box-server/main.cjs", external: [], shim: true, boxServer: true, plugins: [noElectron] },
+  {
+    in: "src/box/channels/whatsapp-linked/worker.ts",
+    out: "dist/whatsapp-worker/main.mjs",
+    format: "esm",
+    external: BAILEYS_OPTIONAL_PEERS,
+    shim: false,
+    boxServer: true,
+    plugins: [noElectron],
+  },
 ];
 
 async function buildNode() {
@@ -55,12 +70,14 @@ async function buildNode() {
     .filter((entry) => !boxServerOnly || entry.boxServer)
     .map((entry) => ({
       ...nodeTarget,
+      format: entry.format ?? "cjs",
       entryPoints: [join(root, entry.in)],
       outfile: join(root, entry.out),
       external: entry.external,
       plugins: entry.plugins ?? [],
       minify: production,
       ...(entry.shim ? { banner: { js: IMPORT_META_BANNER } } : {}),
+      ...(entry.format === "esm" ? { banner: { js: ESM_REQUIRE_BANNER } } : {}),
       define: { ...(entry.shim ? { "import.meta.url": "__import_meta_url" } : {}), "process.env.NODE_ENV": JSON.stringify(production ? "production" : "development") },
     }));
   if (watch) {

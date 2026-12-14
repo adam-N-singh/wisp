@@ -3,7 +3,7 @@
 // before sessions existed: its files, entry ids, ordered stamps, events and model requests are
 // compared with a recording (fixtures/main-session.json, made with RECORD_MAIN_SESSION=1).
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -11,9 +11,10 @@ import { startBoxServer } from "../../src/box-server/server";
 import type { ClaudeCodeEngine, EngineHost } from "../../src/box/claude-code";
 import { Harness } from "../../src/box/harness";
 import { McpManager } from "../../src/box/mcp";
+import type { PromptSnapshot } from "../../src/box/prompt-snapshot";
 import { BoxStore } from "../../src/box/store";
 import type { LocalToolDescriptor, ToolResult } from "../../src/shared/gateway-protocol";
-import type { AgentSummary, SendMessageEntry } from "../../src/shared/model";
+import { type AgentSummary, MAIN_SESSION, type SendMessageEntry } from "../../src/shared/model";
 import { type ScriptedReply, type ScriptedRequest, startScriptedModel, until } from "./scripted-model";
 
 const dirs: string[] = [];
@@ -188,7 +189,95 @@ async function sessionsSetup(script: (request: ScriptedRequest) => ScriptedReply
   return { dir, store, harness, model, events, send };
 }
 
+/** A store on a fresh box folder with agent a1, for tests that need no harness. */
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "wisp-sessions-store-"));
+  dirs.push(dir);
+  const store = new BoxStore(dir);
+  store.putAgent(agent("a1"));
+  after(() => store.close());
+  return { dir, store };
+}
+
 const ROOM = "group:room-1";
+
+test("the main session keeps state of its own", () => {
+  const { dir, store } = setup();
+  store.patchSessionState("a1", MAIN_SESSION, { lastInput: { tokens: 1200, chars: 4800, model: "mock:mock-1" } });
+  assert.deepEqual(store.sessionState("a1", MAIN_SESSION).lastInput, { tokens: 1200, chars: 4800, model: "mock:mock-1" });
+  const reopened = new BoxStore(dir);
+  try {
+    assert.deepEqual(reopened.sessionState("a1", MAIN_SESSION).lastInput, { tokens: 1200, chars: 4800, model: "mock:mock-1" });
+  } finally {
+    reopened.close();
+  }
+});
+
+test("patchSessionState merges, and undefined removes a key", () => {
+  const { store } = setup();
+  store.patchSessionState("a1", MAIN_SESSION, { lastInput: { tokens: 5, chars: 20, model: "mock:mock-1" } });
+  store.patchSessionState("a1", MAIN_SESSION, { lastInput: undefined });
+  assert.equal("lastInput" in store.sessionState("a1", MAIN_SESSION), false);
+});
+
+/** A small snapshot as the harness keeps one. */
+function snapshot(reason: PromptSnapshot["reason"] = "new"): PromptSnapshot {
+  return { epoch: "e", base: "B", toolsKey: "k", system: "S", tools: [], learned: { memories: {}, skills: {} }, rendered: { memories: {}, skills: {} }, takenAt: 1, reason };
+}
+
+test("a session's prompt snapshot has a file of its own, survives a reopened store and goes with its session", () => {
+  const { dir, store } = setup();
+  store.setSessionState("a1", ROOM, { claudeCodeSession: { id: "cc-1", lastUserSeq: 1 } });
+  store.setPromptSnapshot("a1", MAIN_SESSION, snapshot("new"));
+  store.setPromptSnapshot("a1", ROOM, snapshot("settings"));
+  assert.ok(existsSync(join(dir, "sessions", "a1", "main.prompt.json")));
+  assert.ok(existsSync(join(dir, "sessions", "a1", "group~room-1.prompt.json")));
+  assert.doesNotMatch(readFileSync(join(dir, "sessions", "a1", "index.json"), "utf8"), /"system"/, "not in the index");
+  const reopened = new BoxStore(dir);
+  try {
+    assert.deepEqual(reopened.promptSnapshot("a1", MAIN_SESSION), snapshot("new"));
+    assert.equal(reopened.promptSnapshot("a1", ROOM)?.reason, "settings");
+    reopened.deleteSession("a1", ROOM);
+    assert.equal(existsSync(join(dir, "sessions", "a1", "group~room-1.prompt.json")), false, "deleting the session deletes its snapshot");
+    assert.equal(reopened.promptSnapshot("a1", ROOM), undefined);
+    reopened.setPromptSnapshot("a1", MAIN_SESSION, undefined);
+    assert.equal(existsSync(join(dir, "sessions", "a1", "main.prompt.json")), false);
+    assert.equal(reopened.promptSnapshot("a1", MAIN_SESSION), undefined);
+    // Deleting the agent deletes its sessions' snapshots with them.
+    reopened.setPromptSnapshot("a1", MAIN_SESSION, snapshot());
+    reopened.deleteAgent("a1");
+    assert.equal(existsSync(join(dir, "sessions", "a1")), false);
+    assert.equal(reopened.promptSnapshot("a1", MAIN_SESSION), undefined);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("a snapshot an earlier build kept in index.json is ignored, and dropped on the next write", () => {
+  const { dir, store } = setup();
+  mkdirSync(join(dir, "sessions", "a1"), { recursive: true });
+  writeFileSync(join(dir, "sessions", "a1", "index.json"), JSON.stringify({ schemaVersion: 1, sessions: { "": { lastInput: { tokens: 1, chars: 4 }, prompt: snapshot() } } }));
+  assert.equal(store.promptSnapshot("a1", MAIN_SESSION), undefined, "the next step takes one, as for a box that never had one");
+  assert.deepEqual(store.sessionState("a1", MAIN_SESSION), { lastInput: { tokens: 1, chars: 4 } });
+  store.patchSessionState("a1", MAIN_SESSION, { lastInput: { tokens: 2, chars: 8, model: "mock:mock-1" } });
+  assert.doesNotMatch(readFileSync(join(dir, "sessions", "a1", "index.json"), "utf8"), /"prompt"/);
+});
+
+test("session states are read once and kept as written: a copy read and changed changes nothing", () => {
+  const { dir, store } = setup();
+  store.setSessionState("a1", ROOM, { claudeCodeSession: { id: "cc-1", lastUserSeq: 1 } });
+  const read = store.sessionState("a1", ROOM);
+  read.claudeCodeSession!.id = "changed";
+  assert.equal(store.sessionState("a1", ROOM).claudeCodeSession?.id, "cc-1");
+  // Served from memory: the file going away doesn't change what the store holds.
+  rmSync(join(dir, "sessions", "a1", "index.json"));
+  assert.equal(store.sessionState("a1", ROOM).claudeCodeSession?.id, "cc-1");
+});
+
+test("a bad session id is still refused", () => {
+  const { store } = setup();
+  assert.throws(() => store.patchSessionState("a1", "../x", { lastInput: { tokens: 1, chars: 4, model: "mock:mock-1" } }));
+});
 
 test("two sessions of one agent run at the same time, each in its own transcript and model conversation", async () => {
   let release: () => void = () => undefined;

@@ -17,6 +17,7 @@ import { type BoxConfig, boxAdminEdge, type BoxServerStatus } from "../shared/ed
 import { GATEWAY_PROTOCOL_VERSION } from "../shared/gateway-protocol";
 import type { ClaudeCodeStatus } from "../shared/model";
 import { type BoxHost, startBoxHost } from "../box/host";
+import type { WorkerHandle } from "../box/channels/whatsapp-linked/adapter";
 import { CommandError, readJson, sendJson as json } from "../box/http";
 import { ServerChatGptSignIn, writePrivateFile } from "./chatgpt-sign-in";
 import { effectiveConfig, isLoopbackHost, type OperatorConfig, readOperatorConfig, scrubSecretEnv, type ServerSettings, UsageError } from "./config";
@@ -31,6 +32,8 @@ export interface BoxServerOptions {
   chatGptAuthBase?: string;
   /** Finds and checks the server's Claude Code (tests replace it). */
   detectClaudeCode?(executable: string | null): Promise<ClaudeCodeStatus>;
+  /** Starts the WhatsApp worker with the environment given; the real child process unless a test gives a fake. */
+  spawnWhatsAppWorker?(env: NodeJS.ProcessEnv): WorkerHandle;
   log(line: string): void;
 }
 
@@ -41,7 +44,8 @@ export interface BoxServer {
   readonly createdTokenFile: string | null;
   readonly host: BoxHost;
   status(): BoxServerStatus;
-  close(): void;
+  /** Resolves once the phone channel's worker has saved its session and exited (or been killed). */
+  close(): Promise<void>;
 }
 
 /** Admin methods that change the box; with WISP_BOX_ADMIN=off only the read-only ones answer. */
@@ -171,6 +175,12 @@ export async function startBoxServer(options: BoxServerOptions): Promise<BoxServ
     return true;
   }
 
+  // The WhatsApp worker runs with none of the server's model or cloud secrets.
+  const workerEnv = () => {
+    const env = { ...options.env };
+    scrubSecretEnv(env);
+    return env;
+  };
   const host = await startBoxHost({
     dataDir: settings.dataDir,
     version: options.version,
@@ -180,6 +190,10 @@ export async function startBoxServer(options: BoxServerOptions): Promise<BoxServ
     tls: settings.tls != null ? { cert: readFileSync(settings.tls.certFile), key: readFileSync(settings.tls.keyFile) } : null,
     bridgeListener: "loopback",
     config: effective.config,
+    // A server has no secret store: the phone channel starts at once, its files unsealed (mode 0o600).
+    channels: "start",
+    workerEnv,
+    ...(options.spawnWhatsAppWorker != null ? { spawnWhatsAppWorker: options.spawnWhatsAppWorker } : {}),
     refreshChatGptToken: (force) => chatgpt.accessToken(force),
     mcpAuth: {
       accessToken: (server, force) => mcpSignIns.accessToken(server.id, server.url, force),

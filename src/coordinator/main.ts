@@ -5,7 +5,7 @@
 // and the desktop panel.
 import { createPortPeer, mainPort, type MessagePortMainLike, type PortPeer } from "../shared/rpc/transports";
 import { createEdgeClient, serveEdge } from "../shared/rpc/runtime";
-import { eventChannel } from "../shared/rpc/edge";
+import { EdgeCallFailure, eventChannel } from "../shared/rpc/edge";
 import { coordinatorControlEdge, coordinatorMainEdge, gatewayEdge, type SendPromptArgs, type TranscribeAudioArgs } from "../shared/edges";
 import { type AgentSummary, isAgentWorking, type VoiceTranscription } from "../shared/model";
 import { GatewayClient } from "./gateway-client";
@@ -75,13 +75,22 @@ function bootstrap(port: MessagePortMainLike): void {
   });
 }
 
+/** Refusals the renderer says plainly to the user, which aren't failures. */
+const EXPECTED_REFUSALS = new Set(["compact.busy"]);
+
 function attachRenderer(id: string, port: MessagePortMainLike): void {
   renderers.get(id)?.close();
   const peer = createPortPeer(mainPort(port), `renderer:${id}`);
   renderers.set(id, peer);
   const forward = (method: string) => (args: unknown) => gateway!.dispatchCommand(method, args);
   const handlers = { ...Object.fromEntries(Object.keys(gatewayEdge.methods).map((method) => [method, forward(method)])), deliverMessage, answerToolApproval, speechToText };
-  serveEdge(gatewayEdge, handlers as never, peer.server, { onError: (method, error) => log(`gateway ${method} failed: ${String(error)}`) });
+  serveEdge(gatewayEdge, handlers as never, peer.server, {
+    // /compact during a turn is refused as expected, and said so in the composer: not a failure to log.
+    onError: (method, error) => {
+      if (error instanceof EdgeCallFailure && EXPECTED_REFUSALS.has(error.code)) return;
+      log(`gateway ${method} failed: ${String(error)}`);
+    },
+  });
   peer.closed.then(() => {
     if (renderers.get(id) === peer) renderers.delete(id);
   });

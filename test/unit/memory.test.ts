@@ -179,7 +179,7 @@ test("memory prompt: ids and dates, pending changes apart, a budget, guidance on
   const { store, harness } = setup();
   const row = store.getAgent("a1")!;
   const empty = harness.systemPrompt(row);
-  assert.match(empty, /\n## Memory\nYou keep a memory across conversations[^\n]*\nYour memory is empty so far\.\nHow to keep your memory:\n/);
+  assert.match(empty, /\n## Memory\nThis list was taken when the conversation started\.[^\n]*\nYou keep a memory across conversations[^\n]*\nYour memory is empty so far\.\nHow to keep your memory:\n/);
   assert.match(empty, /with save_memory, one short fact per memory: facts about the user and their work/);
   assert.match(empty, /Don't save secrets/);
   assert.doesNotMatch(empty, /reviews your memory/);
@@ -213,12 +213,12 @@ test("memory prompt: ids and dates, pending changes apart, a budget, guidance on
   assert.deepEqual(memoriesForPrompt([old, middle, recent], 40), { current: [middle, recent], pending: [], omitted: 1 });
   assert.ok(memoryInstructions([old, middle, recent], { review: false, budget: 40 }).includes("(1 more memory doesn't fit here.)"));
 
-  // The agent's own memories, between its skills and the user's instructions.
+  // The agent's own memories, last: after its skills and the user's instructions.
   const saved = addMemory(store, "a1", "Prefers metric units.", "agent", false).memory;
   const withInstructions = { ...row, instructions: "Be brief." };
   const system = harness.systemPrompt(withInstructions);
   assert.match(system, new RegExp(`\\nYour memories \\(id, date written\\):\\n- \\[${saved.id}\\] ${day(saved.updatedAt)}: Prefers metric units\\.\\n`));
-  assert.ok(system.indexOf("## Memory") < system.indexOf("## Instructions from the user"));
+  assert.ok(system.indexOf("## Instructions from the user") < system.indexOf("## Memory"));
   assert.match(harness.systemPrompt({ ...row, memoryReview: true }), /\n- The user reviews your memory/);
 });
 
@@ -261,7 +261,7 @@ test("harness: the agent saves, updates and forgets memories with its tools, and
   assert.match(full.detail!.output, /^The memory is full: .* Make room first: merge related memories with update_memory or forget ones that no longer matter, then try again\.$/);
 });
 
-test("harness: a run reads the agent's memories when its turn starts, and Import memory's notes become memories", async () => {
+test("harness: a conversation's prompt lists the memories there were when it started, and Import memory's notes become memories", async () => {
   // A scripted OpenAI-compatible model that records the system prompt of every request.
   const systems: string[] = [];
   const model = createServer(async (request, response) => {
@@ -297,12 +297,15 @@ test("harness: a run reads the agent's memories when its turn starts, and Import
   assert.equal(systems[1], systems[0], "the save doesn't change the prompt under the rest of its turn");
   assert.match(systems[0], /Your memory is empty so far\./);
   await send("What do you know about me?", "n2");
-  assert.match(systems[2], new RegExp(`- \\[${units.id}\\] ${day(units.updatedAt)}: Prefers metric units\\.`), "the next turn's prompt lists it");
+  assert.equal(systems[2], systems[0], "nor under the rest of its conversation");
+  harness.startFresh("a1");
+  await send("What do you know about me?", "n3");
+  assert.match(systems[3], new RegExp(`- \\[${units.id}\\] ${day(units.updatedAt)}: Prefers metric units\\.`), "a fresh conversation's prompt lists it");
 
   // Import memory sends the pasted notes as a message, and the agent saves what's worth keeping.
   const notes = "I'm a data engineer at Acme.\nI like short answers with the code first.";
   assert.equal(memoryImportPrompt(`\n${notes}\n\n`).split("\n\n")[1], notes);
-  await send(memoryImportPrompt(notes), "n3");
+  await send(memoryImportPrompt(notes), "n4");
   assert.deepEqual(store.listMemories("a1").map((saved) => saved.text), ["Prefers metric units.", "I'm a data engineer at Acme.", "I like short answers with the code first."]);
   assert.deepEqual(replies(store.entries("a1")).pop()?.content, "Done.");
 });
@@ -401,7 +404,7 @@ test("box gateway: with the mock model, a memory saved in one conversation is in
   // Start fresh conversation forgets the conversation, not the memory.
   await api(server, "resetConversation", { id });
   assert.deepEqual(await entries(), []);
-  assert.match(await systemPrompt("n2"), new RegExp(`\\n## Memory\\n[^\\n]*\\nYour memories \\(id, date written\\):\\n- \\[${teal.id}\\] ${day(teal.updatedAt)}: The user’s favourite colour is teal\\.\\n`));
+  assert.match(await systemPrompt("n2"), new RegExp(`\\n## Memory\\n[^\\n]*\\n[^\\n]*\\nYour memories \\(id, date written\\):\\n- \\[${teal.id}\\] ${day(teal.updatedAt)}: The user’s favourite colour is teal\\.\\n`));
 
   // The Memory tab adds, edits and deletes; refusals are for the user.
   const lisbon = (await api<AgentMemory[]>(server, "createAgentMemory", { id, text: "Works  from\nLisbon." })).find((saved) => saved.source === "user")!;
@@ -421,6 +424,8 @@ test("box gateway: with the mock model, a memory saved in one conversation is in
   await until(async () => (await memories()).some((saved) => saved.review?.action === "add"));
   await idle();
   const concise = (await memories()).find((saved) => saved.review != null)!;
+  // The conversation keeps the prompt it started with: a fresh one lists what waits for review.
+  await api(server, "resetConversation", { id });
   const reviewing = await systemPrompt("n4");
   assert.match(reviewing, new RegExp(`\\nWaiting for the user's approval, not in effect yet:\\n- \\[${concise.id}\\] new: Likes concise answers\\.\\n`));
   assert.match(reviewing, /\n- The user reviews your memory/);
@@ -443,4 +448,37 @@ test("box gateway: with the mock model, a memory saved in one conversation is in
   assert.ok(existsSync(join(dir, "memories", `${id}.json`)));
   await api(server, "removeAgents", { ids: [id] });
   assert.equal(existsSync(join(dir, "memories", `${id}.json`)), false);
+});
+
+test("box gateway: what the user deletes or edits in the Memory tab stops being sent on the next message; what they add waits for a note", async () => {
+  const server = await bootBox(tempDir());
+  const { agent: created } = await api<{ agent: AgentSummary }>(server, "addAgent", { name: "Forgetter", description: "" });
+  const id = created.id;
+  const entries = async () => (await api<{ entries: TranscriptEntry[] }>(server, "readTranscriptEnd", { id, limit: 200 })).entries;
+  const systemPrompt = async (nonce: string) => {
+    const before = replies(await entries()).length;
+    await api(server, "deliverMessage", { agentId: id, prompt: "/system", clientNonce: nonce });
+    await until(async () => replies(await entries()).length > before);
+    await until(async () => (await api<AgentSummary[]>(server, "rosterAgents", {})).find((row) => row.id === id)?.isRunning === false);
+    return replies(await entries()).pop()!.content;
+  };
+  const added = async (text: string) => (await api<AgentMemory[]>(server, "createAgentMemory", { id, text })).find((saved) => saved.text === text)!;
+  const lisbon = await added("Works from Lisbon.");
+  const tea = await added("Likes tea.");
+  const first = await systemPrompt("n1");
+  assert.match(first, /Works from Lisbon\./);
+  assert.match(first, /Likes tea\./);
+
+  await api(server, "deleteAgentMemory", { id, memoryId: lisbon.id });
+  await api(server, "updateAgentMemory", { id, memoryId: tea.id, text: "Likes green tea." });
+  const second = await systemPrompt("n2");
+  assert.doesNotMatch(second, /Works from Lisbon\./);
+  assert.doesNotMatch(second, /Likes tea\./);
+  assert.match(second, /Likes green tea\./);
+
+  // Added: the conversation keeps the prompt it has, and the next message carries a note.
+  await added("Uses pnpm.");
+  assert.doesNotMatch(await systemPrompt("n3"), /Uses pnpm\./);
+  const noted = (await entries()).findLast((entry): entry is MessageEntry => entry.kind === "message" && entry.role === "user")!;
+  assert.match(noted.contextNotes?.join("\n") ?? "", /memory added \[\w+\]: "Uses pnpm\."/);
 });

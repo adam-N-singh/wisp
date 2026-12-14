@@ -7,7 +7,7 @@
 // starts with "/<command>" (or Run now, or the skill's schedule) carries the
 // body itself.
 import { randomUUID } from "node:crypto";
-import { type AgentId, type InvokedSkill, qualifiedSkillCommand, type Skill, skillCommand, type SkillSpec } from "../shared/model";
+import { type AgentId, type InvokedSkill, qualifiedSkillCommand, type Skill, skillCommand, type SkillSpec, type SkillTrigger } from "../shared/model";
 import { describeCron, isValidCron } from "./cron";
 import { computeNextRun, skillSchedule } from "./scheduler";
 
@@ -168,7 +168,9 @@ export function buildSkill(agentId: AgentId, spec: SkillSpec, others: TakenSkill
   if (description.length > MAX_SKILL_DESCRIPTION) throw new Error(`A skill’s description can be up to ${MAX_SKILL_DESCRIPTION} characters.`);
   if (body.length === 0) throw new Error("A skill needs instructions.");
   if (body.length > MAX_SKILL_BODY) throw new Error(`A skill’s instructions can be up to ${MAX_SKILL_BODY.toLocaleString("en-US")} characters.`);
-  const trigger = spec.trigger == null ? null : { isEnabled: spec.trigger.isEnabled, schedule: spec.trigger.schedule.trim() };
+  // Where its result goes outlives an edit that leaves it out (the app's skill editor doesn't send it); "app" turns the phone off.
+  const deliver = spec.trigger?.deliver ?? existing?.trigger?.deliver;
+  const trigger: SkillTrigger | null = spec.trigger == null ? null : { isEnabled: spec.trigger.isEnabled, schedule: spec.trigger.schedule.trim(), ...(spec.trigger.catchUp != null ? { catchUp: spec.trigger.catchUp } : {}), ...(deliver != null ? { deliver } : {}) };
   if (trigger != null && !isValidCron(trigger.schedule)) throw new Error(`Invalid cron schedule "${trigger.schedule}".`);
   const now = Date.now();
   const id = existing?.id ?? randomUUID();
@@ -228,19 +230,29 @@ function firstParagraph(body: string): string | null {
  * wins, since listSkills puts them first.
  */
 function skillByCommand(skills: Skill[], typed: string): Skill | null {
-  if (typed.includes(":")) {
-    const wanted = qualifiedSkillCommand(typed);
-    const exact = skills.filter((skill) => qualifiedSkillCommand(skill.name) === wanted);
-    return exact.find((skill) => skill.source === "plugin") ?? exact[0] ?? null;
-  }
+  const matching = skills.filter((skill) => commandNames(typed, skill.name));
+  return typed.includes(":") ? (matching.find((skill) => skill.source === "plugin") ?? matching[0] ?? null) : (matching[0] ?? null);
+}
+
+/**
+ * Whether the command typed (without its "/") names the skill called `name` (or whose command is
+ * `name`): with a colon, exactly; without one, with the colon and the spaces folded alike.
+ */
+export function commandNames(typed: string, name: string): boolean {
+  if (typed.includes(":")) return qualifiedSkillCommand(name) === qualifiedSkillCommand(typed);
   const wanted = skillCommand(typed);
-  return wanted.length === 0 ? null : (skills.find((skill) => skillCommand(skill.name) === wanted) ?? null);
+  return wanted.length > 0 && skillCommand(name) === wanted;
+}
+
+/** The "/<command>" a prompt starts with, without its "/", alone or followed by more text; null when it starts with none. */
+export function promptCommand(prompt: string): string | null {
+  return /^\/([\p{L}\p{N}][\p{L}\p{N}:-]*)(?=\s|$)/u.exec(prompt.trimStart())?.[1] ?? null;
 }
 
 /** The skill a prompt runs: "/<command>" at its start, alone or followed by more text ("/plugin:skill" for a plugin's). */
 export function skillForPrompt(prompt: string, skills: Skill[]): Skill | null {
-  const match = /^\/([\p{L}\p{N}][\p{L}\p{N}:-]*)(?=\s|$)/u.exec(prompt.trimStart());
-  return match != null ? skillByCommand(skills, match[1]) : null;
+  const typed = promptCommand(prompt);
+  return typed != null ? skillByCommand(skills, typed) : null;
 }
 
 /** A skill by the name the model gave load_skill: its name, its command, or either with odd spacing or case. */
